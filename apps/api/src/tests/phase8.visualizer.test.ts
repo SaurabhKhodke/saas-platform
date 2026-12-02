@@ -136,9 +136,12 @@ describe('Phase 8: Live Infrastructure Flow Visualizer API, RBAC & Real Redis Pr
     expect(stateRes.status).toBe(200);
     const { snapshot, events } = stateRes.body.data;
     expect(snapshot.redis.status).toBe('available');
+    expect(snapshot.postgres.maxConnections).toBeGreaterThan(0);
+    expect(snapshot.apiMetrics).toBeDefined();
     expect(snapshot.rabbitmq.exchanges.length).toBeGreaterThanOrEqual(3);
     expect(snapshot.bullmq.queues.length).toBe(2);
     expect(snapshot.instrumentationLimitations.redis).toBeTruthy();
+    expect(snapshot.instrumentationLimitations.postgres).toBeTruthy();
 
     const eventTypes = events.map((e: { eventType: string }) => e.eventType);
     expect(eventTypes).toContain('redis.cache_miss');
@@ -146,6 +149,33 @@ describe('Phase 8: Live Infrastructure Flow Visualizer API, RBAC & Real Redis Pr
     expect(eventTypes).toContain('redis.cache_hit');
     expect(eventTypes).toContain('redis.command_del');
     expect(eventTypes).toContain('redis.command_incr');
+  });
+
+  it('executes real PostgreSQL indexed, slow-query, and BullMQ learning probes with Super Admin auth', async () => {
+    const pgFastRes = await request(app)
+      .post('/api/v1/platform/visualizer/probe')
+      .set('Authorization', `Bearer ${platformToken}`)
+      .send({ action: 'postgres_indexed_lookup' });
+    expect(pgFastRes.status).toBe(200);
+    expect(pgFastRes.body.data.action).toBe('postgres_indexed_lookup');
+    expect(typeof pgFastRes.body.data.durationMs).toBe('number');
+
+    const pgSlowRes = await request(app)
+      .post('/api/v1/platform/visualizer/probe')
+      .set('Authorization', `Bearer ${platformToken}`)
+      .send({ action: 'postgres_slow_query', delayMs: 80 });
+    expect(pgSlowRes.status).toBe(200);
+    expect(pgSlowRes.body.data.action).toBe('postgres_slow_query');
+    expect(Number(pgSlowRes.body.data.durationMs)).toBeGreaterThanOrEqual(60);
+
+    const bullRes = await request(app)
+      .post('/api/v1/platform/visualizer/probe')
+      .set('Authorization', `Bearer ${platformToken}`)
+      .send({ action: 'bullmq_demo_job', delayMs: 1500, count: 1 });
+    expect(bullRes.status).toBe(200);
+    expect(bullRes.body.data.queue).toBe('sla-timers');
+    expect(Array.isArray(bullRes.body.data.jobIds)).toBe(true);
+    expect(bullRes.body.data.jobIds.length).toBe(1);
   });
 
   it('blocks interactive probes in production environment', async () => {

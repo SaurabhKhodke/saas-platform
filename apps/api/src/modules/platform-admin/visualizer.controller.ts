@@ -1,7 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import amqplib from 'amqplib';
 import type { Request, Response } from 'express';
-import { RABBITMQ_TOPOLOGY } from '@opspulse/event-contracts';
+import { Kafka } from 'kafkajs';
+import {
+  ALL_KAFKA_TOPICS,
+  createDomainEventEnvelope,
+  KAFKA_TOPICS,
+  RABBITMQ_TOPOLOGY,
+  type DomainEventType,
+} from '@opspulse/event-contracts';
 import {
   REDIS_VISUALIZER_KEYS,
   type VisualizerEvent,
@@ -9,6 +16,7 @@ import {
 } from '@opspulse/shared-types';
 import {
   faultRuntime,
+  getActiveTraceparent,
   isVisualizerEnabled,
   publishVisualizerBatch,
   readRecentVisualizerEvents,
@@ -28,11 +36,48 @@ import {
   checkRedisHealth,
   ensureCacheRedisConnected,
 } from '../../infrastructure/cache/redis.js';
-import { prisma } from '../../infrastructure/database/prisma.js';
+import {
+  checkDatabaseHealth,
+  getPostgresVisualizerStats,
+  prisma,
+} from '../../infrastructure/database/prisma.js';
 import { getKafkaVisualizerTopology } from '../../infrastructure/event-streaming/kafka-inspector.js';
-import { getBullMqQueueStats } from '../../infrastructure/jobs/queue-client.js';
+import {
+  enqueueNotificationJob,
+  enqueueSlaTimerJob,
+  getBullMqQueueStats,
+} from '../../infrastructure/jobs/queue-client.js';
 import { getRabbitMqQueueStats } from '../../infrastructure/messaging/rabbitmq-inspector.js';
-import { getTelemetryCorrelationContext } from '../../infrastructure/telemetry/telemetry.js';
+import {
+  apiMetrics,
+  getTelemetryCorrelationContext,
+} from '../../infrastructure/telemetry/telemetry.js';
+import { ticketsService } from '../tickets/tickets.service.js';
+
+function matchAmqpTopic(pattern: string, routingKey: string): boolean {
+  const pat = pattern.split('.');
+  const key = routingKey.split('.');
+  const walk = (pi: number, ki: number): boolean => {
+    if (pi === pat.length && ki === key.length) return true;
+    if (pat[pi] === '#') {
+      if (pi === pat.length - 1) return true;
+      for (let k = ki; k <= key.length; k++) {
+        if (walk(pi + 1, k)) return true;
+      }
+      return false;
+    }
+    if (pi === pat.length || ki === key.length) return false;
+    if (pat[pi] === '*' || pat[pi] === key[ki]) return walk(pi + 1, ki + 1);
+    return false;
+  };
+  return walk(0, 0);
+}
+
+const DOMAIN_EVENT_BINDINGS: ReadonlyArray<{ queue: string; bindingKey: string }> = [
+  { queue: RABBITMQ_TOPOLOGY.QUEUES.TICKET_ASSIGNMENT, bindingKey: 'ticket.created' },
+  { queue: RABBITMQ_TOPOLOGY.QUEUES.WORKFLOW_TRIGGER, bindingKey: 'ticket.#' },
+  { queue: RABBITMQ_TOPOLOGY.QUEUES.TICKET_AUDIT, bindingKey: '#' },
+];
 
 function evaluateVisualizerProbeSafety() {
   const config = getConfig();
@@ -82,6 +127,8 @@ async function buildVisualizerTopologySnapshot(redis: Redis | null) {
   const [
     redisHealth,
     redisKeyspace,
+    dbHealth,
+    pgStats,
     bullmq,
     rabbitmq,
     kafka,
@@ -90,6 +137,8 @@ async function buildVisualizerTopologySnapshot(redis: Redis | null) {
   ] = await Promise.all([
     checkRedisHealth(),
     readSafeRedisKeyspaceOverview(redis),
+    checkDatabaseHealth(),
+    getPostgresVisualizerStats(),
     getBullMqQueueStats(),
     getRabbitMqQueueStats(),
     getKafkaVisualizerTopology(),
@@ -104,6 +153,8 @@ async function buildVisualizerTopologySnapshot(redis: Redis | null) {
     if (row.status === 'FAILED') outbox.failed = row._count._all;
   }
 
+  const measuredApi = apiMetrics.getMeasuredApiSnapshot(60);
+
   return {
     timestamp: new Date().toISOString(),
     environment: config.DEPLOY_ENVIRONMENT,
@@ -111,7 +162,23 @@ async function buildVisualizerTopologySnapshot(redis: Redis | null) {
     probeSafety: evaluateVisualizerProbeSafety(),
     activeSimulations: simActive,
     activeFaults: faultRuntime.getActiveFaults(),
+    apiMetrics: {
+      rps1m: measuredApi.rps1m,
+      p95Ms: measuredApi.latencyMs.p95,
+      p50Ms: measuredApi.latencyMs.p50,
+      errorRatePercent: measuredApi.errorRatePercent,
+      dbOperationsTotal: measuredApi.dbOperations.total,
+      dbOperationsErrors: measuredApi.dbOperations.errors,
+    },
     outbox,
+    postgres: {
+      status: dbHealth.ok ? 'available' : 'unavailable',
+      latencyMs: dbHealth.latencyMs,
+      activeConnections: pgStats.activeConnections,
+      idleConnections: pgStats.idleConnections,
+      totalConnections: pgStats.totalConnections,
+      maxConnections: pgStats.maxConnections,
+    },
     redis: {
       status: redisHealth.ok ? 'available' : 'unavailable',
       latencyMs: redisHealth.latencyMs,
@@ -163,8 +230,10 @@ async function buildVisualizerTopologySnapshot(redis: Redis | null) {
     instrumentationLimitations: {
       redis:
         'Visualizes client-observed Redis operations (GET hit/miss, SET EX, DEL, INCR/HSET/LPUSH/RPOP/EXPIRE/TTL) with cached values redacted; internal single-threaded Redis C event loop steps are represented logically.',
+      postgres:
+        'Captures ORM-level query boundaries, durations, ACID Outbox mutations, pg_stat_activity connection counts, and safe EXPLAIN summaries; internal PostgreSQL lock manager and MVCC vacuum internals are not traced per-tuple.',
       rabbitmq:
-        'Exchange publish confirmation, binding evaluation, delivery tag, ACK/requeue/DLQ events are observed directly from Outbox publisher ConfirmChannel and operational consumers; internal Erlang broker memory routing is shown logically from confirmed bindings.',
+        'Exchange publish confirmation, binding evaluation, delivery tag, ACK/requeue/DLQ events are observed directly from publisher ConfirmChannel and operational consumers; internal Erlang broker memory routing is shown logically from confirmed bindings.',
       kafka:
         'Partition number and baseOffset are captured verbatim from KafkaJS RecordMetadata returned on acks=-1 produce; consumer fetch, group rebalance, projection upsert, and offset commits come directly from the consumer process.',
       bullmq:
@@ -215,7 +284,6 @@ export const visualizerController = {
       timestamp: new Date().toISOString(),
     });
 
-    // Coalesce high-frequency event bursts every 50ms to protect browser rendering
     const pendingBatch: VisualizerEvent[] = [];
     let flushTimer: NodeJS.Timeout | null = null;
     const flushBatch = () => {
@@ -307,6 +375,8 @@ export const visualizerController = {
     const suffix = input.keySuffix ?? 'default';
     const probeKey = `opspulse:cache:visualizer:probe:${suffix}`;
     const { traceId, correlationId } = getTelemetryCorrelationContext();
+    const traceparent = getActiveTraceparent();
+    const redis = await ensureCacheRedisConnected();
     let resultData: Record<string, unknown> = {};
 
     if (action === 'redis_cache_lookup') {
@@ -332,7 +402,6 @@ export const visualizerController = {
         invalidated: true,
       };
     } else if (action === 'redis_ops_lab') {
-      const redis = await ensureCacheRedisConnected();
       if (!redis) {
         throw new AppError(503, 'REDIS_UNAVAILABLE', 'Redis is currently unavailable.');
       }
@@ -370,12 +439,20 @@ export const visualizerController = {
           status: 'success',
           durationMs: incrMs,
           label: `INCR -> ${newCounter} (EXPIRE ${input.ttlSeconds}s)`,
-          metadata: { command: 'INCR + EXPIRE', key: counterKey, value: newCounter, ttlSeconds: input.ttlSeconds },
+          metadata: {
+            command: 'INCR + EXPIRE',
+            key: counterKey,
+            value: newCounter,
+            ttlSeconds: input.ttlSeconds,
+          },
         },
       );
 
       const t1 = performance.now();
-      await redis.hset(hashKey, { probeRun: String(newCounter), updatedAt: new Date().toISOString() });
+      await redis.hset(hashKey, {
+        probeRun: String(newCounter),
+        updatedAt: new Date().toISOString(),
+      });
       await redis.expire(hashKey, input.ttlSeconds);
       await redis.hget(hashKey, 'probeRun');
       const hMs = Math.max(0.1, Math.round((performance.now() - t1) * 10) / 10);
@@ -390,7 +467,12 @@ export const visualizerController = {
         status: 'hit',
         durationMs: hMs,
         label: `HSET + HGET ${hashKey}`,
-        metadata: { command: 'HSET / HGET', key: hashKey, fields: ['probeRun', 'updatedAt'], ttlSeconds: input.ttlSeconds },
+        metadata: {
+          command: 'HSET / HGET',
+          key: hashKey,
+          fields: ['probeRun', 'updatedAt'],
+          ttlSeconds: input.ttlSeconds,
+        },
       });
 
       const t2 = performance.now();
@@ -419,11 +501,269 @@ export const visualizerController = {
         counterValue: newCounter,
         ttlSeconds: remainingTtl,
       };
+    } else if (action === 'postgres_indexed_lookup') {
+      const sampleTenant = await prisma.tenant.findFirst({
+        orderBy: { createdAt: 'asc' },
+        select: { id: true, slug: true },
+      });
+      if (!sampleTenant) {
+        throw new AppError(404, 'TENANT_NOT_FOUND', 'No seeded tenant available for Postgres probe.');
+      }
+
+      const opId = randomUUID();
+      const startedAt = performance.now();
+      const [rows, explainRows, pgStats] = await Promise.all([
+        prisma.ticket.findMany({
+          where: { tenantId: sampleTenant.id },
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: { id: true, ticketNumber: true, status: true, priority: true },
+        }),
+        prisma.$queryRaw<Array<{ 'QUERY PLAN': unknown }>>`
+          EXPLAIN (FORMAT JSON)
+          SELECT id, ticket_number, status, priority
+          FROM tickets
+          WHERE tenant_id = ${sampleTenant.id}::uuid
+          ORDER BY created_at DESC
+          LIMIT 5
+        `,
+        getPostgresVisualizerStats(),
+      ]);
+      const durationMs = Math.max(0.1, Math.round((performance.now() - startedAt) * 10) / 10);
+      const planJson = explainRows[0]?.['QUERY PLAN'] as Array<{ Plan?: { 'Node Type'?: string } }> | undefined;
+      const planNodeType = planJson?.[0]?.Plan?.['Node Type'] ?? 'Index / Scan';
+
+      await publishVisualizerBatch(
+        [
+          {
+            traceId,
+            correlationId,
+            technology: 'postgres',
+            eventType: 'postgres.query_initiated',
+            source: 'app',
+            destination: 'pg-pool',
+            operationId: opId,
+            status: 'processing',
+            label: `SELECT top 5 tickets (${sampleTenant.slug})`,
+            metadata: { table: 'tickets', tenantSlug: sampleTenant.slug, limit: 5 },
+          },
+          {
+            traceId,
+            correlationId,
+            technology: 'postgres',
+            eventType: 'postgres.plan_executed',
+            source: 'pg-pool',
+            destination: 'postgres-storage',
+            operationId: opId,
+            status: 'success',
+            durationMs,
+            label: `${planNodeType} (${rows.length} rows, ${durationMs}ms)`,
+            metadata: {
+              planNodeType,
+              rowCount: rows.length,
+              durationMs,
+              activeConnections: pgStats.activeConnections,
+              idleConnections: pgStats.idleConnections,
+            },
+          },
+          {
+            traceId,
+            correlationId,
+            technology: 'postgres',
+            eventType: 'postgres.result_returned',
+            source: 'postgres-storage',
+            destination: 'app',
+            operationId: opId,
+            status: 'success',
+            durationMs,
+            label: `Returned ${rows.length} ticket rows`,
+            metadata: { rowCount: rows.length, planNodeType },
+          },
+        ],
+        redis,
+      );
+
+      resultData = {
+        action,
+        tenantSlug: sampleTenant.slug,
+        rowCount: rows.length,
+        planNodeType,
+        durationMs,
+        pgStats,
+      };
+    } else if (action === 'postgres_slow_query') {
+      const delayMs = Math.min(1000, Math.max(50, input.delayMs ?? 300));
+      const sleepSeconds = delayMs / 1000;
+      const opId = randomUUID();
+      const startedAt = performance.now();
+      await prisma.$executeRaw`SELECT pg_sleep(${sleepSeconds})`;
+      const durationMs = Math.max(0.1, Math.round((performance.now() - startedAt) * 10) / 10);
+
+      await publishVisualizerBatch(
+        [
+          {
+            traceId,
+            correlationId,
+            technology: 'postgres',
+            eventType: 'postgres.query_initiated',
+            source: 'app',
+            destination: 'pg-pool',
+            operationId: opId,
+            status: 'processing',
+            label: `Slow query probe (${delayMs}ms target)`,
+            metadata: { targetDelayMs: delayMs },
+          },
+          {
+            traceId,
+            correlationId,
+            technology: 'postgres',
+            eventType: 'postgres.slow_query',
+            source: 'pg-pool',
+            destination: 'postgres-storage',
+            operationId: opId,
+            status: 'retrying',
+            durationMs,
+            label: `Slow query completed in ${durationMs}ms`,
+            metadata: { targetDelayMs: delayMs, measuredDurationMs: durationMs },
+          },
+          {
+            traceId,
+            correlationId,
+            technology: 'postgres',
+            eventType: 'postgres.result_returned',
+            source: 'postgres-storage',
+            destination: 'app',
+            operationId: opId,
+            status: 'success',
+            durationMs,
+            label: `Delayed response (${durationMs}ms)`,
+            metadata: { measuredDurationMs: durationMs },
+          },
+        ],
+        redis,
+      );
+
+      resultData = {
+        action,
+        targetDelayMs: delayMs,
+        durationMs,
+        measuredDurationMs: durationMs,
+      };
+    } else if (action === 'rabbitmq_topic_routing') {
+      const config = getConfig();
+      const allowedRoutingKeys: readonly DomainEventType[] = [
+        'ticket.created',
+        'ticket.status_changed',
+        'customer.created',
+      ];
+      const requestedKey = (input.routingKey ?? 'ticket.created') as DomainEventType;
+      const routingKey: DomainEventType = allowedRoutingKeys.includes(requestedKey)
+        ? requestedKey
+        : 'ticket.created';
+
+      const sampleTenant = await prisma.tenant.findFirst({
+        orderBy: { createdAt: 'asc' },
+        select: { id: true },
+      });
+      if (!sampleTenant) {
+        throw new AppError(404, 'TENANT_NOT_FOUND', 'No seeded tenant available.');
+      }
+
+      const envelope = createDomainEventEnvelope({
+        eventType: routingKey,
+        tenantId: sampleTenant.id,
+        aggregateType: routingKey.startsWith('customer.') ? 'customer' : 'ticket',
+        aggregateId: randomUUID(),
+        correlationId,
+        causationId: traceparent ?? null,
+        traceparent,
+        actor: { type: 'system', id: req.auth?.userId ?? null },
+        data: { visualizerTopicRoutingProbe: true, routingKey },
+      });
+
+      const startedAt = performance.now();
+      const conn = await amqplib.connect(config.RABBITMQ_URL, { timeout: 3000 });
+      try {
+        const ch = await conn.createConfirmChannel();
+        await ch.assertExchange(RABBITMQ_TOPOLOGY.EXCHANGES.DOMAIN_EVENTS, 'topic', { durable: true });
+        ch.publish(
+          RABBITMQ_TOPOLOGY.EXCHANGES.DOMAIN_EVENTS,
+          routingKey,
+          Buffer.from(JSON.stringify(envelope), 'utf8'),
+          {
+            persistent: true,
+            contentType: 'application/json',
+            messageId: envelope.eventId,
+            correlationId,
+            headers: {
+              'x-event-version': 1,
+              'x-tenant-id': sampleTenant.id,
+              ...(traceparent ? { traceparent } : {}),
+            },
+          },
+        );
+        await ch.waitForConfirms();
+        await ch.close().catch(() => undefined);
+      } finally {
+        await conn.close().catch(() => undefined);
+      }
+
+      const durationMs = Math.max(0.1, Math.round((performance.now() - startedAt) * 10) / 10);
+      const matchedQueues = DOMAIN_EVENT_BINDINGS.filter((b) =>
+        matchAmqpTopic(b.bindingKey, routingKey),
+      );
+      const visEvents: PublishVisualizerInput[] = [
+        {
+          traceId,
+          correlationId,
+          technology: 'rabbitmq',
+          eventType: 'message.published',
+          source: 'rmq-producer',
+          destination: `exchange:${RABBITMQ_TOPOLOGY.EXCHANGES.DOMAIN_EVENTS}`,
+          operationId: envelope.eventId,
+          status: 'success',
+          durationMs,
+          label: `Topic publish (${routingKey})`,
+          metadata: {
+            messageId: envelope.eventId,
+            exchange: RABBITMQ_TOPOLOGY.EXCHANGES.DOMAIN_EVENTS,
+            exchangeType: 'topic',
+            routingKey,
+            matchedQueueCount: matchedQueues.length,
+          },
+        },
+        ...matchedQueues.map<PublishVisualizerInput>((match) => ({
+          traceId,
+          correlationId,
+          technology: 'rabbitmq',
+          eventType: 'message.routed',
+          source: `exchange:${RABBITMQ_TOPOLOGY.EXCHANGES.DOMAIN_EVENTS}`,
+          destination: `queue:${match.queue}`,
+          operationId: envelope.eventId,
+          status: 'pending',
+          label: `${match.bindingKey} -> ${match.queue}`,
+          metadata: {
+            messageId: envelope.eventId,
+            exchange: RABBITMQ_TOPOLOGY.EXCHANGES.DOMAIN_EVENTS,
+            routingKey,
+            bindingPattern: match.bindingKey,
+            queue: match.queue,
+          },
+        })),
+      ];
+      await publishVisualizerBatch(visEvents, redis);
+
+      resultData = {
+        action,
+        exchange: RABBITMQ_TOPOLOGY.EXCHANGES.DOMAIN_EVENTS,
+        routingKey,
+        matchedQueues: matchedQueues.map((m) => m.queue),
+        messageId: envelope.eventId,
+      };
     } else if (action === 'rabbitmq_unmatched_direct') {
       const config = getConfig();
       const routingKey = input.routingKey ?? 'visualizer.unmatched.route';
       const msgId = randomUUID();
-      const redis = await ensureCacheRedisConnected();
       const startedAt = performance.now();
 
       const conn = await amqplib.connect(config.RABBITMQ_URL, { timeout: 3000 });
@@ -503,6 +843,271 @@ export const visualizerController = {
       } finally {
         await conn.close().catch(() => undefined);
       }
+    } else if (action === 'kafka_partition_produce') {
+      const config = getConfig();
+      const count = Math.min(6, Math.max(1, input.count ?? 3));
+      const sampleTenant = await prisma.tenant.findFirst({
+        orderBy: { createdAt: 'asc' },
+        select: { id: true },
+      });
+      if (!sampleTenant) {
+        throw new AppError(404, 'TENANT_NOT_FOUND', 'No seeded tenant available.');
+      }
+
+      const kafka = new Kafka({
+        clientId: 'opspulse-visualizer-probe',
+        brokers: config.kafkaBrokerList,
+        connectionTimeout: 3000,
+        requestTimeout: 5000,
+      });
+
+      const admin = kafka.admin();
+      await admin.connect();
+      try {
+        const existingTopics = await admin.listTopics();
+        const missing = ALL_KAFKA_TOPICS.filter((t) => !existingTopics.includes(t));
+        if (missing.length > 0) {
+          await admin.createTopics({
+            waitForLeaders: true,
+            topics: missing.map((topic) => ({
+              topic,
+              numPartitions: 3,
+              replicationFactor: 1,
+            })),
+          });
+        }
+      } finally {
+        await admin.disconnect().catch(() => undefined);
+      }
+
+      const producer = kafka.producer({ allowAutoTopicCreation: false });
+      await producer.connect();
+      const producedRecords: Array<{ partition: number; offset: string; key: string }> = [];
+      try {
+        const visEvents: PublishVisualizerInput[] = [];
+        for (let i = 0; i < count; i++) {
+          const aggregateId = randomUUID();
+          const envelope = createDomainEventEnvelope({
+            eventType: 'ticket.status_changed',
+            tenantId: sampleTenant.id,
+            aggregateType: 'ticket',
+            aggregateId,
+            correlationId,
+            causationId: traceparent ?? null,
+            traceparent,
+            actor: { type: 'system', id: req.auth?.userId ?? null },
+            data: { visualizerKafkaProbe: true, index: i + 1 },
+          });
+          const t0 = performance.now();
+          const metadata = await producer.send({
+            topic: KAFKA_TOPICS.TICKET_EVENTS,
+            acks: -1,
+            messages: [
+              {
+                key: aggregateId,
+                value: JSON.stringify(envelope),
+                headers: {
+                  eventId: envelope.eventId,
+                  eventType: envelope.eventType,
+                  tenantId: sampleTenant.id,
+                  correlationId,
+                  ...(traceparent ? { traceparent } : {}),
+                },
+              },
+            ],
+          });
+          const durationMs = Math.max(0.1, Math.round((performance.now() - t0) * 10) / 10);
+          const part = metadata[0]?.partition ?? 0;
+          const off = metadata[0]?.baseOffset ?? '0';
+          producedRecords.push({ partition: part, offset: off, key: aggregateId });
+
+          visEvents.push(
+            {
+              traceId,
+              correlationId,
+              technology: 'kafka',
+              eventType: 'record.produced',
+              source: 'kafka-producer',
+              destination: 'kafka-broker',
+              operationId: `${KAFKA_TOPICS.TICKET_EVENTS}:${part}:${off}`,
+              status: 'processing',
+              durationMs,
+              label: `Keyed record #${i + 1} -> ${KAFKA_TOPICS.TICKET_EVENTS}`,
+              metadata: {
+                topic: KAFKA_TOPICS.TICKET_EVENTS,
+                key: aggregateId,
+                acks: -1,
+                eventId: envelope.eventId,
+              },
+            },
+            {
+              traceId,
+              correlationId,
+              technology: 'kafka',
+              eventType: 'partition.appended',
+              source: 'kafka-broker',
+              destination: `partition:${KAFKA_TOPICS.TICKET_EVENTS}:${part}`,
+              operationId: `${KAFKA_TOPICS.TICKET_EVENTS}:${part}:${off}`,
+              status: 'success',
+              durationMs,
+              label: `P${part} @ offset ${off}`,
+              metadata: {
+                topic: KAFKA_TOPICS.TICKET_EVENTS,
+                partition: part,
+                offset: off,
+                key: aggregateId,
+              },
+            },
+          );
+        }
+        await publishVisualizerBatch(visEvents, redis);
+      } finally {
+        await producer.disconnect().catch(() => undefined);
+      }
+
+      resultData = {
+        action,
+        topic: KAFKA_TOPICS.TICKET_EVENTS,
+        count: producedRecords.length,
+        records: producedRecords,
+      };
+    } else if (action === 'bullmq_demo_job') {
+      const delayMs = input.delayMs ?? 0;
+      const count = Math.min(5, Math.max(1, input.count ?? 1));
+      const openTicket = await prisma.ticket.findFirst({
+        where: {
+          status: { in: ['OPEN', 'IN_PROGRESS'] },
+          assigneeUserId: { not: null },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          tenantId: true,
+          ticketNumber: true,
+          priority: true,
+          dueAt: true,
+          assigneeUserId: true,
+        },
+      });
+      if (!openTicket || !openTicket.assigneeUserId) {
+        throw new AppError(404, 'TICKET_NOT_FOUND', 'No seeded open assigned ticket available for BullMQ probe.');
+      }
+
+      const jobIds: string[] = [];
+      for (let i = 0; i < count; i++) {
+        if (delayMs > 0) {
+          const resJob = await enqueueSlaTimerJob(
+            {
+              stage: 'WARNING',
+              idempotencyKey: `vis-sla-${randomUUID()}`,
+              tenantId: openTicket.tenantId,
+              ticketId: openTicket.id,
+              ticketNumber: openTicket.ticketNumber,
+              priority: openTicket.priority,
+              dueAtIso: (openTicket.dueAt ?? new Date(Date.now() + 60_000)).toISOString(),
+              correlationId,
+              ...(traceparent ? { traceparent } : {}),
+            },
+            delayMs,
+          );
+          jobIds.push(resJob.jobId);
+        } else {
+          const resJob = await enqueueNotificationJob({
+            jobType: 'ticket.assigned',
+            idempotencyKey: `vis-notif-${randomUUID()}`,
+            tenantId: openTicket.tenantId,
+            recipientUserId: openTicket.assigneeUserId,
+            ticketId: openTicket.id,
+            ticketNumber: openTicket.ticketNumber,
+            subject: `[Lab] Job lifecycle check on ${openTicket.ticketNumber}`,
+            message: 'Interactive learning job dispatched from Infrastructure Visualizer.',
+            correlationId,
+            ...(traceparent ? { traceparent } : {}),
+            sendEmail: true,
+          });
+          jobIds.push(resJob.jobId);
+        }
+      }
+
+      resultData = {
+        action,
+        queue: delayMs > 0 ? 'sla-timers' : 'notifications',
+        delayMs,
+        count: jobIds.length,
+        jobIds,
+      };
+    } else if (action === 'ticket_full_flow') {
+      const sampleMembership = await prisma.membership.findFirst({
+        where: {
+          status: 'ACTIVE',
+          tenant: { slug: 'acme' },
+        },
+        include: {
+          tenant: true,
+          user: true,
+          membershipRoles: { include: { role: { include: { rolePermissions: { include: { permission: true } } } } } },
+        },
+      });
+      const sampleCustomer = sampleMembership
+        ? await prisma.customer.findFirst({
+            where: { tenantId: sampleMembership.tenantId, archivedAt: null },
+            select: { id: true },
+          })
+        : null;
+      const sampleAssignee = sampleMembership
+        ? await prisma.membership.findFirst({
+            where: { tenantId: sampleMembership.tenantId, status: 'ACTIVE' },
+            orderBy: { createdAt: 'desc' },
+            select: { userId: true },
+          })
+        : null;
+
+      if (!sampleMembership || !sampleCustomer || !sampleAssignee) {
+        throw new AppError(404, 'SEED_REQUIRED', 'Seeded Acme tenant, customer, and member are required.');
+      }
+
+      type TicketAuthContext = Parameters<typeof ticketsService.createTicket>[0];
+      const authCtx: TicketAuthContext = {
+        userId: sampleMembership.userId,
+        email: sampleMembership.user.email,
+        firstName: sampleMembership.user.firstName,
+        lastName: sampleMembership.user.lastName,
+        scope: 'TENANT',
+        platformRole: null,
+        tenantId: sampleMembership.tenantId,
+        membershipId: sampleMembership.id,
+        roles: sampleMembership.membershipRoles.map(
+          (mr) => mr.role.code as TicketAuthContext['roles'][number],
+        ),
+        permissions: sampleMembership.membershipRoles.flatMap((mr) =>
+          mr.role.rolePermissions.map(
+            (rp) => rp.permission.code as TicketAuthContext['permissions'][number],
+          ),
+        ),
+        customerProfileId: null,
+      };
+
+      const created = await ticketsService.createTicket(
+        authCtx,
+        {
+          customerId: sampleCustomer.id,
+          subject: `Learning Lab Ticket Flow (${suffix})`,
+          description: 'Single traced workflow demonstrating API -> Redis -> PostgreSQL + Outbox -> RabbitMQ + Kafka + BullMQ.',
+          priority: 'HIGH',
+          category: 'Technical',
+          assigneeUserId: sampleAssignee.userId,
+        },
+        correlationId,
+      );
+
+      resultData = {
+        action,
+        traceId,
+        correlationId,
+        ticketId: created.ticket.id,
+        ticketNumber: created.ticket.ticketNumber,
+        tenantSlug: sampleMembership.tenant.slug,
+      };
     }
 
     await prisma.auditLog.create({

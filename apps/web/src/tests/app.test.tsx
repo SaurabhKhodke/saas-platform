@@ -950,6 +950,22 @@ describe('OpsPulse Frontend Application', () => {
             probeSafety: { allowed: true, reason: null },
             activeSimulations: 0,
             activeFaults: [],
+            apiMetrics: {
+              rps1m: 12,
+              p95Ms: 42,
+              p50Ms: 14,
+              errorRatePercent: 0,
+              dbOperationsTotal: 19,
+              dbOperationsErrors: 0,
+            },
+            postgres: {
+              status: 'available',
+              latencyMs: 3.4,
+              activeConnections: 2,
+              idleConnections: 6,
+              totalConnections: 8,
+              maxConnections: 100,
+            },
             outbox: { pending: 0, published: 14, failed: 0 },
             redis: {
               status: 'available',
@@ -1016,6 +1032,7 @@ describe('OpsPulse Frontend Application', () => {
             },
             instrumentationLimitations: {
               redis: 'Redis client instrumentation note.',
+              postgres: 'Prisma query hook note.',
               rabbitmq: 'RabbitMQ client instrumentation note.',
               kafka: 'Kafka RecordMetadata instrumentation note.',
               bullmq: 'BullMQ worker event instrumentation note.',
@@ -1068,6 +1085,22 @@ describe('OpsPulse Frontend Application', () => {
         return jsonResponse({ action: 'redis_cache_lookup', cacheHit: false, ttlSeconds: 30 });
       }
 
+      if (url.includes('/platform/fault-experiments/catalog')) {
+        return jsonResponse({
+          config: {
+            enabled: true,
+            allowed: true,
+            blockReason: null,
+            limits: { maxDurationSeconds: 120, maxActiveRuns: 2 },
+            killSwitch: { active: false },
+            activeRunCount: 0,
+          },
+          catalog: [],
+          activeFaults: [],
+          runs: [],
+        });
+      }
+
       return jsonResponse({});
     });
 
@@ -1085,18 +1118,44 @@ describe('OpsPulse Frontend Application', () => {
     await waitFor(() => {
       expect(screen.getByText('Live Infrastructure Flow Visualizer')).toBeInTheDocument();
     });
+    // Guided Learn is the default beginner entry point
+    expect(screen.getByTestId('guided-learn-section')).toBeInTheDocument();
+    expect(screen.getByTestId('guided-lesson-card')).toBeInTheDocument();
     expect(screen.getByTestId('visualizer-canvas')).toBeInTheDocument();
     expect(screen.getByTestId('timeline-row-redis.cache_hit')).toBeInTheDocument();
 
-    // Switch to Redis mode and verify Redis topology nodes + step inspection
+    // Trigger Guided Lesson Experiment and answer Quiz question
+    await user.click(screen.getByTestId('lesson-run-experiment-btn'));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining('/platform/visualizer/probe'),
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    expect(screen.getByTestId('lesson-quiz-box')).toBeInTheDocument();
+
+    // Switch to Architecture Labs mode
+    await user.click(screen.getByTestId('mode-tab-labs'));
+    expect(screen.getByTestId('architecture-labs-section')).toBeInTheDocument();
+
+    // Switch to Failure Lab mode and inspect beginner fault presets + comparison table
+    await user.click(screen.getByTestId('mode-tab-failure-lab'));
+    await waitFor(() => {
+      expect(screen.getByTestId('failure-lab-panel')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('failure-impact-table')).toBeInTheDocument();
+
+    // Switch to Live Trace & Explorer mode and inspect topology + event explanation
+    await user.click(screen.getByTestId('mode-tab-explorer'));
     await user.click(screen.getByRole('button', { name: 'Redis' }));
     expect(screen.getByTestId('topology-node-redis-keyspace')).toBeInTheDocument();
 
-    // Click timeline row to pause and inspect
+    // Click timeline row to pause and verify both plain-English explanation and correlation ID
     await user.click(screen.getByTestId('timeline-row-redis.cache_hit'));
+    expect(screen.getByTestId('visualizer-step-explanation')).toBeInTheDocument();
     expect(screen.getByTestId('visualizer-inspector')).toHaveTextContent('corr-vis-1234');
 
-    // Trigger real Redis probe button
+    // Trigger real Redis probe button from Explorer toolbar
     await user.click(screen.getByRole('button', { name: 'Redis GET (Miss → SET → Hit)' }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(

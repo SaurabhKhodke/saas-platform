@@ -217,11 +217,12 @@ export async function readRecentVisualizerEvents(
           return parseRawList(techRaw).sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
         }
       } else {
-        const perTechQuota = Math.min(30, Math.max(10, Math.floor(limit / 6)));
-        const globalQuota = Math.max(20, limit - perTechQuota * 4);
-        const [globalRaw, redisRaw, rmqRaw, kafkaRaw, bullRaw] = await Promise.all([
+        const perTechQuota = Math.min(25, Math.max(8, Math.floor(limit / 7)));
+        const globalQuota = Math.max(20, limit - perTechQuota * 5);
+        const [globalRaw, redisRaw, pgRaw, rmqRaw, kafkaRaw, bullRaw] = await Promise.all([
           redis.lrange(REDIS_VISUALIZER_KEYS.RECENT_EVENTS, 0, globalQuota - 1),
           redis.lrange(`${REDIS_VISUALIZER_KEYS.RECENT_BY_TECH_PREFIX}redis`, 0, perTechQuota - 1),
+          redis.lrange(`${REDIS_VISUALIZER_KEYS.RECENT_BY_TECH_PREFIX}postgres`, 0, perTechQuota - 1),
           redis.lrange(`${REDIS_VISUALIZER_KEYS.RECENT_BY_TECH_PREFIX}rabbitmq`, 0, perTechQuota - 1),
           redis.lrange(`${REDIS_VISUALIZER_KEYS.RECENT_BY_TECH_PREFIX}kafka`, 0, perTechQuota - 1),
           redis.lrange(`${REDIS_VISUALIZER_KEYS.RECENT_BY_TECH_PREFIX}bullmq`, 0, perTechQuota - 1),
@@ -230,6 +231,7 @@ export async function readRecentVisualizerEvents(
         const byId = new Map<string, VisualizerEvent>();
         for (const ev of parseRawList([
           ...redisRaw,
+          ...pgRaw,
           ...rmqRaw,
           ...kafkaRaw,
           ...bullRaw,
