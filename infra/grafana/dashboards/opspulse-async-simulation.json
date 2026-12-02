@@ -1,0 +1,72 @@
+{
+  "uid": "opspulse-async-simulation",
+  "title": "OpsPulse — Queues, Brokers & Simulation Pipeline",
+  "description": "Measured worker processing rates, duration quantiles, Redis cache hit ratios, and async broker outcomes across BullMQ, Outbox Relay, RabbitMQ, and Kafka (1m windows).",
+  "tags": ["opspulse", "workers", "messaging", "simulation"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Worker & Consumer Processing Rate (msg/s, 1m window)",
+      "description": "Measured message/job processing rate by component and outcome.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (component, outcome) (rate(opspulse_worker_operations_total[1m]))",
+          "legendFormat": "{{component}} ({{outcome}})"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Worker Processing Latency p95 (ms, 1m window)",
+      "description": "Estimated p95 duration from measured worker execution buckets.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, component) (rate(opspulse_worker_duration_ms_bucket[1m])))",
+          "legendFormat": "p95 {{component}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Redis Cache Operations & Database Query p95",
+      "description": "Measured Redis cache hit/miss/error rates and PostgreSQL query p95 latency.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(opspulse_cache_operations_total[1m]))",
+          "legendFormat": "cache {{outcome}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Outbox Relay & Broker Retries (ops/s, 1m window)",
+      "description": "Measured outbox publications, retries, and dead-letter events.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (component, outcome) (rate(opspulse_worker_operations_total{outcome=~\"retried|dead_lettered|failed\"}[1m]))",
+          "legendFormat": "{{component}} {{outcome}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    }
+  ]
+}

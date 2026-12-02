@@ -1,0 +1,153 @@
+# syntax=docker/dockerfile:1.7
+
+# ==============================================================================
+# OpsPulse Backend & Worker Multi-Target Production Dockerfile
+# Targets: api | worker-bullmq | worker-outbox-relay | consumer-rabbitmq | consumer-kafka | simulator | migrator
+# Standards: Pinned base image, multi-stage build, non-root user, no .env/secrets
+# ==============================================================================
+
+FROM node:24.15.0-bookworm-slim AS base
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates openssl \
+  && rm -rf /var/lib/apt/lists/*
+RUN corepack enable && corepack prepare pnpm@12.23.0 --activate
+WORKDIR /app
+
+# ------------------------------------------------------------------------------
+# Stage 1: Install full workspace dependencies (build + dev tools)
+# ------------------------------------------------------------------------------
+FROM base AS deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .nvmrc ./
+COPY packages/config/package.json packages/config/package.json
+COPY packages/event-contracts/package.json packages/event-contracts/package.json
+COPY packages/shared-types/package.json packages/shared-types/package.json
+COPY packages/telemetry/package.json packages/telemetry/package.json
+COPY packages/validation/package.json packages/validation/package.json
+COPY apps/api/package.json apps/api/package.json
+COPY apps/simulator/package.json apps/simulator/package.json
+COPY apps/workers/bullmq/package.json apps/workers/bullmq/package.json
+COPY apps/workers/outbox-relay/package.json apps/workers/outbox-relay/package.json
+COPY apps/workers/rabbitmq/package.json apps/workers/rabbitmq/package.json
+COPY apps/workers/kafka/package.json apps/workers/kafka/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY prisma/schema.prisma prisma/schema.prisma
+
+RUN pnpm install --frozen-lockfile
+
+# ------------------------------------------------------------------------------
+# Stage 2: Compile shared packages and backend/worker/simulator applications
+# ------------------------------------------------------------------------------
+FROM deps AS builder
+COPY packages packages
+COPY apps/api apps/api
+COPY apps/simulator apps/simulator
+COPY apps/workers apps/workers
+COPY prisma prisma
+COPY tsconfig.base.json ./
+
+RUN pnpm db:generate \
+  && pnpm build:packages \
+  && pnpm --filter @opspulse/api build \
+  && pnpm --filter @opspulse/worker-bullmq build \
+  && pnpm --filter @opspulse/worker-outbox-relay build \
+  && pnpm --filter @opspulse/consumer-rabbitmq build \
+  && pnpm --filter @opspulse/consumer-kafka build \
+  && pnpm --filter @opspulse/simulator build
+
+FROM builder AS pruner
+# Prune devDependencies for minimal runtime images; @prisma/client postinstall regenerates client
+RUN CI=true pnpm prune --prod \
+  && for d in packages/* apps/* apps/workers/*; do [ -d "$d" ] && mkdir -p "$d/node_modules"; done
+
+# ------------------------------------------------------------------------------
+# Stage 3: Minimal shared runtime base (non-root `node` user)
+# ------------------------------------------------------------------------------
+FROM base AS runtime-base
+ENV NODE_ENV=production
+
+COPY --chown=node:node --from=pruner /app/package.json /app/pnpm-workspace.yaml ./
+COPY --chown=node:node --from=pruner /app/node_modules ./node_modules
+COPY --chown=node:node --from=pruner /app/prisma ./prisma
+
+COPY --chown=node:node --from=pruner /app/packages/config/package.json ./packages/config/package.json
+COPY --chown=node:node --from=pruner /app/packages/config/dist ./packages/config/dist
+COPY --chown=node:node --from=pruner /app/packages/config/node_modules ./packages/config/node_modules
+COPY --chown=node:node --from=pruner /app/packages/event-contracts/package.json ./packages/event-contracts/package.json
+COPY --chown=node:node --from=pruner /app/packages/event-contracts/dist ./packages/event-contracts/dist
+COPY --chown=node:node --from=pruner /app/packages/event-contracts/node_modules ./packages/event-contracts/node_modules
+COPY --chown=node:node --from=pruner /app/packages/shared-types/package.json ./packages/shared-types/package.json
+COPY --chown=node:node --from=pruner /app/packages/shared-types/dist ./packages/shared-types/dist
+COPY --chown=node:node --from=pruner /app/packages/shared-types/node_modules ./packages/shared-types/node_modules
+COPY --chown=node:node --from=pruner /app/packages/telemetry/package.json ./packages/telemetry/package.json
+COPY --chown=node:node --from=pruner /app/packages/telemetry/dist ./packages/telemetry/dist
+COPY --chown=node:node --from=pruner /app/packages/telemetry/node_modules ./packages/telemetry/node_modules
+COPY --chown=node:node --from=pruner /app/packages/validation/package.json ./packages/validation/package.json
+COPY --chown=node:node --from=pruner /app/packages/validation/dist ./packages/validation/dist
+COPY --chown=node:node --from=pruner /app/packages/validation/node_modules ./packages/validation/node_modules
+
+# ------------------------------------------------------------------------------
+# Runtime Targets
+# ------------------------------------------------------------------------------
+FROM runtime-base AS api
+COPY --chown=node:node --from=pruner /app/apps/api/package.json ./apps/api/package.json
+COPY --chown=node:node --from=pruner /app/apps/api/dist ./apps/api/dist
+COPY --chown=node:node --from=pruner /app/apps/api/node_modules ./apps/api/node_modules
+USER node
+EXPOSE 4000
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 4000) + '/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+CMD ["node", "apps/api/dist/server.js"]
+
+FROM runtime-base AS worker-bullmq
+COPY --chown=node:node --from=pruner /app/apps/workers/bullmq/package.json ./apps/workers/bullmq/package.json
+COPY --chown=node:node --from=pruner /app/apps/workers/bullmq/dist ./apps/workers/bullmq/dist
+COPY --chown=node:node --from=pruner /app/apps/workers/bullmq/node_modules ./apps/workers/bullmq/node_modules
+USER node
+EXPOSE 9401
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.WORKER_METRICS_PORT || 9401) + '/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+CMD ["node", "apps/workers/bullmq/dist/index.js"]
+
+FROM runtime-base AS worker-outbox-relay
+COPY --chown=node:node --from=pruner /app/apps/workers/outbox-relay/package.json ./apps/workers/outbox-relay/package.json
+COPY --chown=node:node --from=pruner /app/apps/workers/outbox-relay/dist ./apps/workers/outbox-relay/dist
+COPY --chown=node:node --from=pruner /app/apps/workers/outbox-relay/node_modules ./apps/workers/outbox-relay/node_modules
+USER node
+EXPOSE 9402
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.WORKER_METRICS_PORT || 9402) + '/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+CMD ["node", "apps/workers/outbox-relay/dist/index.js"]
+
+FROM runtime-base AS consumer-rabbitmq
+COPY --chown=node:node --from=pruner /app/apps/workers/rabbitmq/package.json ./apps/workers/rabbitmq/package.json
+COPY --chown=node:node --from=pruner /app/apps/workers/rabbitmq/dist ./apps/workers/rabbitmq/dist
+COPY --chown=node:node --from=pruner /app/apps/workers/rabbitmq/node_modules ./apps/workers/rabbitmq/node_modules
+USER node
+EXPOSE 9403
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.WORKER_METRICS_PORT || 9403) + '/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+CMD ["node", "apps/workers/rabbitmq/dist/index.js"]
+
+FROM runtime-base AS consumer-kafka
+COPY --chown=node:node --from=pruner /app/apps/workers/kafka/package.json ./apps/workers/kafka/package.json
+COPY --chown=node:node --from=pruner /app/apps/workers/kafka/dist ./apps/workers/kafka/dist
+COPY --chown=node:node --from=pruner /app/apps/workers/kafka/node_modules ./apps/workers/kafka/node_modules
+USER node
+EXPOSE 9404
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.WORKER_METRICS_PORT || 9404) + '/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+CMD ["node", "apps/workers/kafka/dist/index.js"]
+
+FROM runtime-base AS simulator
+COPY --chown=node:node --from=pruner /app/apps/simulator/package.json ./apps/simulator/package.json
+COPY --chown=node:node --from=pruner /app/apps/simulator/dist ./apps/simulator/dist
+COPY --chown=node:node --from=pruner /app/apps/simulator/node_modules ./apps/simulator/node_modules
+USER node
+EXPOSE 9405
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.WORKER_METRICS_PORT || 9405) + '/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+CMD ["node", "apps/simulator/dist/index.js"]
+
+FROM builder AS migrator
+USER node
+CMD ["./node_modules/.bin/prisma", "migrate", "deploy", "--schema=prisma/schema.prisma"]

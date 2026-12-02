@@ -1,0 +1,88 @@
+{
+  "uid": "opspulse-api-runtime",
+  "title": "OpsPulse — API, Cache & Node.js Runtime",
+  "description": "Measured HTTP throughput, latency percentiles, database/Redis timings, and Node.js runtime health. Rate panels use a 1m rolling window; percentiles are histogram_quantile estimates from measured duration buckets.",
+  "tags": ["opspulse", "api", "runtime"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "API Request Rate by Route (req/s, 1m window)",
+      "description": "Measured rate(opspulse_http_requests_total[1m]) grouped by normalized route template.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (route, method) (rate(opspulse_http_requests_total[1m]))",
+          "legendFormat": "{{method}} {{route}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "API Latency Percentiles (p50 / p95 / p99 ms, 1m window)",
+      "description": "Derived quantiles from measured HTTP request duration histogram buckets.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(opspulse_http_request_duration_ms_bucket[1m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(opspulse_http_request_duration_ms_bucket[1m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(opspulse_http_request_duration_ms_bucket[1m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "HTTP Error & Rate Limit Rate (req/s, 1m window)",
+      "description": "Measured 4xx/5xx responses and login rate-limit rejections.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (status_class) (rate(opspulse_http_requests_total{status_class=~\"4xx|5xx\"}[1m]))",
+          "legendFormat": "{{status_class}}"
+        },
+        {
+          "expr": "sum(rate(opspulse_http_rate_limited_total[1m]))",
+          "legendFormat": "rate-limited (429)"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Node.js Heap & RSS Memory (bytes)",
+      "description": "Measured V8 heap used and resident set size across API and worker processes.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "process_resident_memory_bytes",
+          "legendFormat": "RSS ({{service}})"
+        },
+        {
+          "expr": "nodejs_heap_size_used_bytes",
+          "legendFormat": "Heap Used ({{service}})"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    }
+  ]
+}

@@ -1,0 +1,226 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - development
+      - master
+  push:
+    branches:
+      - development
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lint, Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16.6-alpine
+        env:
+          POSTGRES_DB: opspulse_test
+          POSTGRES_USER: opspulse
+          POSTGRES_PASSWORD: opspulse_ci_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U opspulse -d opspulse_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+      rabbitmq:
+        image: rabbitmq:4.0-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: opspulse
+          RABBITMQ_DEFAULT_PASS: opspulse_ci_test_password
+        ports:
+          - 5672:5672
+          - 15672:15672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+      kafka:
+        image: apache/kafka:3.9.0
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          KAFKA_NUM_PARTITIONS: 3
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+          CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd="/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+
+    env:
+      NODE_ENV: test
+      DEPLOY_ENVIRONMENT: local
+      PORT: 4000
+      PUBLIC_APP_URL: http://localhost:5173
+      API_BASE_URL: http://localhost:4000
+      CORS_ORIGINS: http://localhost:5173
+      DATABASE_URL: postgresql://opspulse:opspulse_ci_test_password@localhost:5432/opspulse_test?schema=public
+      TEST_DATABASE_URL: postgresql://opspulse:opspulse_ci_test_password@localhost:5432/opspulse_test?schema=public
+      REDIS_URL: redis://localhost:6379/0
+      TEST_REDIS_URL: redis://localhost:6379/1
+      RABBITMQ_USER: opspulse
+      RABBITMQ_PASSWORD: opspulse_ci_test_password
+      RABBITMQ_URL: amqp://opspulse:opspulse_ci_test_password@localhost:5672
+      RABBITMQ_MANAGEMENT_URL: http://localhost:15672
+      KAFKA_BROKERS: localhost:9092
+      JWT_ACCESS_SECRET: opspulse-ci-test-jwt-secret-minimum-32-characters
+      ACCESS_TOKEN_TTL: 15m
+      REFRESH_TOKEN_TTL_DAYS: 7
+      COOKIE_SECURE: "false"
+      COOKIE_SAME_SITE: lax
+      SIMULATION_ENABLED: "true"
+      FAULT_INJECTION_ENABLED: "false"
+      OTEL_ENABLED: "false"
+      GIT_COMMIT_SHA: ${{ github.sha }}
+      OCI_REGISTRY: local
+      IMAGE_TAG: ci-${{ github.sha }}
+      SEED_DEMO_PASSWORD: OpsPulse!CiTest2026
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate Prisma schema
+        run: pnpm db:validate
+
+      - name: Generate Prisma client
+        run: pnpm db:generate
+
+      - name: Apply database migrations
+        run: pnpm db:migrate:deploy
+
+      - name: Build workspace packages
+        run: pnpm build:packages
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run API and Web tests
+        run: pnpm test
+
+      - name: Build applications
+        run: pnpm build
+
+  container-smoke-build:
+    name: Container Image Build & Policy Check
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build API runtime container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.runtime
+          target: api
+          push: false
+          load: true
+          tags: opspulse-api:ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build Migrator container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.runtime
+          target: migrator
+          push: false
+          load: true
+          tags: opspulse-migrator:ci-${{ github.sha }}
+          cache-from: type=gha
+
+      - name: Build Web Nginx container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.web
+          target: web
+          push: false
+          load: true
+          tags: opspulse-web:ci-${{ github.sha }}
+          cache-from: type=gha
+
+      - name: Scan API image with Trivy (HIGH/CRITICAL report)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: opspulse-api:ci-${{ github.sha }}
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Validate production deployment compose config
+        env:
+          COMPOSE_PROJECT_NAME: opspulse_ci_validate
+          DEPLOY_ENVIRONMENT: staging
+          PUBLIC_APP_URL: https://staging.opspulse.example
+          CORS_ORIGINS: https://staging.opspulse.example
+          POSTGRES_DB: opspulse_staging
+          POSTGRES_USER: opspulse_stg
+          POSTGRES_PASSWORD: ci-validation-placeholder
+          REDIS_PASSWORD: ci-validation-placeholder
+          RABBITMQ_USER: opspulse_stg
+          RABBITMQ_PASSWORD: ci-validation-placeholder
+          JWT_ACCESS_SECRET: ci-validation-placeholder-jwt-secret-min-32-chars
+          OCI_REGISTRY: local
+          IMAGE_TAG: ci-${{ github.sha }}
+        run: docker compose -f infra/compose/compose.deploy.yaml config -q

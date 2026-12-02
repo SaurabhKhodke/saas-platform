@@ -1,0 +1,17 @@
+packages:
+  - 'apps/*'
+  - 'apps/workers/*'
+  - 'packages/*'
+
+allowBuilds:
+  '@prisma/client': true
+  '@prisma/engines': true
+  '@scarf/scarf': false
+  argon2: true
+  esbuild: true
+  msgpackr-extract: false
+  prisma: true
+
+minimumReleaseAgeExclude:
+  - recharts@3.11.3
+  - amqplib@2.4.3

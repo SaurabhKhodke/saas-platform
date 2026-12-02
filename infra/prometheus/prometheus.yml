@@ -1,0 +1,50 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  - job_name: 'opspulse-api'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:4000']
+        labels:
+          service: 'opspulse-api'
+
+  - job_name: 'opspulse-worker-bullmq'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:9401']
+        labels:
+          service: 'opspulse-worker-bullmq'
+
+  - job_name: 'opspulse-worker-outbox-relay'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:9402']
+        labels:
+          service: 'opspulse-worker-outbox-relay'
+
+  - job_name: 'opspulse-consumer-rabbitmq'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:9403']
+        labels:
+          service: 'opspulse-consumer-rabbitmq'
+
+  - job_name: 'opspulse-consumer-kafka'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:9404']
+        labels:
+          service: 'opspulse-consumer-kafka'
+
+  - job_name: 'opspulse-simulator'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['host.docker.internal:9405']
+        labels:
+          service: 'opspulse-simulator'

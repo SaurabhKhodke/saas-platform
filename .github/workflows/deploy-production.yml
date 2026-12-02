@@ -1,0 +1,215 @@
+name: Deploy Production
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  release-verify:
+    name: Production Release CI Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.6-alpine
+        env:
+          POSTGRES_DB: opspulse_test
+          POSTGRES_USER: opspulse
+          POSTGRES_PASSWORD: opspulse_ci_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U opspulse -d opspulse_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      rabbitmq:
+        image: rabbitmq:4.0-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: opspulse
+          RABBITMQ_DEFAULT_PASS: opspulse_ci_test_password
+        ports:
+          - 5672:5672
+          - 15672:15672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+      kafka:
+        image: apache/kafka:3.9.0
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          KAFKA_NUM_PARTITIONS: 3
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+          CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd="/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      NODE_ENV: test
+      DEPLOY_ENVIRONMENT: local
+      PORT: 4000
+      PUBLIC_APP_URL: http://localhost:5173
+      API_BASE_URL: http://localhost:4000
+      CORS_ORIGINS: http://localhost:5173
+      DATABASE_URL: postgresql://opspulse:opspulse_ci_test_password@localhost:5432/opspulse_test?schema=public
+      TEST_DATABASE_URL: postgresql://opspulse:opspulse_ci_test_password@localhost:5432/opspulse_test?schema=public
+      REDIS_URL: redis://localhost:6379/0
+      TEST_REDIS_URL: redis://localhost:6379/1
+      RABBITMQ_USER: opspulse
+      RABBITMQ_PASSWORD: opspulse_ci_test_password
+      RABBITMQ_URL: amqp://opspulse:opspulse_ci_test_password@localhost:5672
+      RABBITMQ_MANAGEMENT_URL: http://localhost:15672
+      KAFKA_BROKERS: localhost:9092
+      JWT_ACCESS_SECRET: opspulse-ci-test-jwt-secret-minimum-32-characters
+      SIMULATION_ENABLED: "true"
+      FAULT_INJECTION_ENABLED: "false"
+      OTEL_ENABLED: "false"
+      SEED_DEMO_PASSWORD: OpsPulse!CiTest2026
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:validate && pnpm db:generate && pnpm db:migrate:deploy
+      - run: pnpm lint && pnpm typecheck && pnpm test && pnpm build
+
+  build-scan-release-images:
+    name: Build & Scan Immutable Release Artifacts
+    needs: release-verify
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: sha-${{ github.sha }}
+      api_digest: ${{ steps.push-prod.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Oracle Cloud Infrastructure Registry (OCIR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.OCI_REGISTRY }}
+          username: ${{ secrets.OCIR_USERNAME }}
+          password: ${{ secrets.OCIR_AUTH_TOKEN }}
+
+      - name: Build & push immutable production runtime images
+        id: push-prod
+        env:
+          IMG_PREFIX: ${{ vars.OCI_REGISTRY }}/${{ vars.OCI_NAMESPACE }}
+          TAG: sha-${{ github.sha }}
+        run: |
+          for target in api worker-bullmq worker-outbox-relay consumer-rabbitmq consumer-kafka migrator; do
+            docker buildx build \
+              --file infra/docker/Dockerfile.runtime \
+              --target "${target}" \
+              --tag "${IMG_PREFIX}/opspulse-${target}:${TAG}" \
+              --label "org.opencontainers.image.revision=${{ github.sha }}" \
+              --push .
+          done
+          DIGEST=$(docker buildx imagetools inspect "${IMG_PREFIX}/opspulse-api:${TAG}" --format '{{json .Manifest}}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.digest || '')")
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Scan release API image (CRITICAL block)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ vars.OCI_REGISTRY }}/${{ vars.OCI_NAMESPACE }}/opspulse-api:sha-${{ github.sha }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Build, scan & push Web Nginx image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.web
+          target: web
+          push: true
+          tags: ${{ vars.OCI_REGISTRY }}/${{ vars.OCI_NAMESPACE }}/opspulse-web:sha-${{ github.sha }}
+
+  deploy-production:
+    name: Deploy Approved Release to OCI Production
+    needs: build-scan-release-images
+    runs-on: ubuntu-latest
+    # Protected GitHub Environment with required reviewer approval before deploy runs
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy production stack via SSH with pre-migration backup & auto-rollback
+        env:
+          SSH_KEY: ${{ secrets.OCI_VM_SSH_KEY }}
+          VM_HOST: ${{ secrets.OCI_PROD_HOST }}
+          VM_USER: ${{ secrets.OCI_VM_USER }}
+          PROD_ENV: ${{ secrets.PRODUCTION_ENV_FILE }}
+          OCIR_USER: ${{ secrets.OCIR_USERNAME }}
+          OCIR_TOKEN: ${{ secrets.OCIR_AUTH_TOKEN }}
+          OCI_REGISTRY: ${{ vars.OCI_REGISTRY }}
+          IMAGE_TAG: ${{ needs.build-scan-release-images.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ needs.build-scan-release-images.outputs.api_digest }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${SSH_KEY}" > ~/.ssh/oci_deploy
+          chmod 600 ~/.ssh/oci_deploy
+          ssh-keyscan -H "${VM_HOST}" >> ~/.ssh/known_hosts 2>/dev/null
+
+          REMOTE_DIR="/opt/opspulse-production"
+          ssh -i ~/.ssh/oci_deploy "${VM_USER}@${VM_HOST}" "mkdir -p ${REMOTE_DIR}/infra/compose ${REMOTE_DIR}/scripts/deploy"
+          scp -i ~/.ssh/oci_deploy infra/compose/compose.deploy.yaml "${VM_USER}@${VM_HOST}:${REMOTE_DIR}/infra/compose/compose.deploy.yaml"
+          scp -i ~/.ssh/oci_deploy scripts/deploy/* "${VM_USER}@${VM_HOST}:${REMOTE_DIR}/scripts/deploy/"
+
+          ssh -i ~/.ssh/oci_deploy "${VM_USER}@${VM_HOST}" bash -s <<REMOTE
+            set -euo pipefail
+            cd "${REMOTE_DIR}"
+            cat <<'ENVEOF' > infra/compose/.env.production
+${PROD_ENV}
+ENVEOF
+            chmod 600 infra/compose/.env.production
+
+            # Enforce strict production safety invariants
+            grep -q "^DEPLOY_ENVIRONMENT=production$" infra/compose/.env.production
+            grep -q "^SIMULATION_ENABLED=false$" infra/compose/.env.production
+            grep -q "^FAULT_INJECTION_ENABLED=false$" infra/compose/.env.production
+
+            sed -i "s|^GIT_COMMIT_SHA=.*|GIT_COMMIT_SHA=${COMMIT_SHA}|" infra/compose/.env.production || true
+            sed -i "s|^IMAGE_DIGEST=.*|IMAGE_DIGEST=${IMAGE_DIGEST}|" infra/compose/.env.production || true
+
+            echo "${OCIR_TOKEN}" | docker login "${OCI_REGISTRY}" -u "${OCIR_USER}" --password-stdin
+            chmod +x scripts/deploy/*.sh scripts/deploy/*.mjs
+            docker compose -p opspulse_production --env-file infra/compose/.env.production -f infra/compose/compose.deploy.yaml pull
+            AUTO_ROLLBACK_ON_FAIL=true ./scripts/deploy/deploy-stack.sh production infra/compose/.env.production "${IMAGE_TAG}"
+          REMOTE

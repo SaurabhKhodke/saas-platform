@@ -1,0 +1,28 @@
+# Dependencies & virtual stores
+node_modules/
+**/node_modules/
+.pnpm-store/
+
+# Secrets & environment files (NEVER bake into images)
+.env
+.env.*
+!.env.example
+!.env.staging.example
+!.env.production.example
+
+# Git, IDE & local artifacts
+.git/
+.github/
+.vscode/
+.idea/
+.DS_Store
+logs/
+*.log
+coverage/
+**/dist/
+apps/web/dist/
+packages/*/dist/
+*.tsbuildinfo
+prisma/*.db
+playwright-report/
+test-results/

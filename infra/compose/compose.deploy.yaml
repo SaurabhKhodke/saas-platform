@@ -1,0 +1,350 @@
+# ==============================================================================
+# OpsPulse Staging & Production Isolated Deployment Stack
+# Usage:
+#   Staging:
+#     docker compose -p opspulse_staging --env-file infra/compose/.env.staging \
+#       -f infra/compose/compose.deploy.yaml up -d
+#   Production:
+#     docker compose -p opspulse_production --env-file infra/compose/.env.production \
+#       -f infra/compose/compose.deploy.yaml up -d
+#
+# Security & Isolation Guarantees:
+# - PostgreSQL, Redis, RabbitMQ, and Kafka expose ZERO host ports publicly.
+# - All app containers run as non-root (`node` uid 1000 / `nginx` uid 101).
+# - Staging and production use isolated Compose project names, networks, volumes,
+#   and environment files even when deployed on the same OCI VM.
+# - Deployments require pinned commit SHA tags (`IMAGE_TAG`) or immutable digests.
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - opspulse-internal
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - opspulse-internal
+
+  rabbitmq:
+    image: rabbitmq:4.0-management-alpine
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?RABBITMQ_USER is required}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - opspulse-internal
+
+  kafka:
+    image: apache/kafka:3.9.0
+    restart: unless-stopped
+    mem_limit: 640m
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+      KAFKA_HEAP_OPTS: "-Xmx384M -Xms192M"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      - opspulse-internal
+
+  migrate:
+    image: ${MIGRATOR_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-migrator:${IMAGE_TAG:?IMAGE_TAG is required}}
+    profiles: ["migration"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - opspulse-internal
+
+  api:
+    image: ${API_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-api:${IMAGE_TAG:?IMAGE_TAG is required}}
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 320m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT:?DEPLOY_ENVIRONMENT is required}
+      PORT: 4000
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:?PUBLIC_APP_URL is required}
+      API_BASE_URL: http://api:4000
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      RABBITMQ_USER: ${RABBITMQ_USER}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672
+      RABBITMQ_MANAGEMENT_URL: http://rabbitmq:15672
+      KAFKA_BROKERS: kafka:9092
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
+      ACCESS_TOKEN_TTL: ${ACCESS_TOKEN_TTL:-15m}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-7}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-lax}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SIMULATION_ENABLED: ${SIMULATION_ENABLED:-false}
+      SIMULATION_ALLOWED_ENVIRONMENTS: ${SIMULATION_ALLOWED_ENVIRONMENTS:-staging}
+      SIMULATION_ALLOWED_HOSTS: ${SIMULATION_ALLOWED_HOSTS:-localhost,127.0.0.1,api,nginx}
+      SIMULATION_GLOBAL_KILL_SWITCH: ${SIMULATION_GLOBAL_KILL_SWITCH:-false}
+      FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-false}
+      FAULT_INJECTION_ALLOWED_ENVIRONMENTS: ${FAULT_INJECTION_ALLOWED_ENVIRONMENTS:-staging}
+      FAULT_INJECTION_GLOBAL_KILL_SWITCH: ${FAULT_INJECTION_GLOBAL_KILL_SWITCH:-false}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: opspulse-api
+      OCI_REGISTRY: ${OCI_REGISTRY:-local}
+      IMAGE_TAG: ${IMAGE_TAG}
+      IMAGE_DIGEST: ${IMAGE_DIGEST:-}
+      GIT_COMMIT_SHA: ${GIT_COMMIT_SHA:-unknown}
+      DEPLOYED_AT: ${DEPLOYED_AT:-}
+      DEPLOYED_BY: ${DEPLOYED_BY:-ci-deploy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - opspulse-internal
+
+  worker-bullmq:
+    image: ${WORKER_BULLMQ_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-worker-bullmq:${IMAGE_TAG:?IMAGE_TAG is required}}
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 224m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      BULLMQ_WORKER_CONCURRENCY: ${BULLMQ_WORKER_CONCURRENCY:-5}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@opspulse.local}
+      FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-false}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: opspulse-worker-bullmq
+      WORKER_METRICS_PORT: 9401
+    networks:
+      - opspulse-internal
+
+  worker-outbox-relay:
+    image: ${WORKER_OUTBOX_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-worker-outbox-relay:${IMAGE_TAG:?IMAGE_TAG is required}}
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 192m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672
+      KAFKA_BROKERS: kafka:9092
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: opspulse-worker-outbox-relay
+      WORKER_METRICS_PORT: 9402
+    networks:
+      - opspulse-internal
+
+  consumer-rabbitmq:
+    image: ${CONSUMER_RABBITMQ_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-consumer-rabbitmq:${IMAGE_TAG:?IMAGE_TAG is required}}
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 192m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-false}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: opspulse-consumer-rabbitmq
+      WORKER_METRICS_PORT: 9403
+    networks:
+      - opspulse-internal
+
+  consumer-kafka:
+    image: ${CONSUMER_KAFKA_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-consumer-kafka:${IMAGE_TAG:?IMAGE_TAG is required}}
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 192m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      KAFKA_BROKERS: kafka:9092
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      FAULT_INJECTION_ENABLED: ${FAULT_INJECTION_ENABLED:-false}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: opspulse-consumer-kafka
+      WORKER_METRICS_PORT: 9404
+    networks:
+      - opspulse-internal
+
+  simulator:
+    image: ${SIMULATOR_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-simulator:${IMAGE_TAG:?IMAGE_TAG is required}}
+    profiles: ["simulation"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 192m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DEPLOY_ENVIRONMENT: ${DEPLOY_ENVIRONMENT}
+      API_BASE_URL: http://api:4000
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+      SIMULATION_ENABLED: ${SIMULATION_ENABLED:-false}
+      SIMULATION_ALLOWED_ENVIRONMENTS: ${SIMULATION_ALLOWED_ENVIRONMENTS:-staging}
+      SIMULATION_ALLOWED_HOSTS: ${SIMULATION_ALLOWED_HOSTS:-localhost,127.0.0.1,api}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: opspulse-simulator
+      WORKER_METRICS_PORT: 9405
+    networks:
+      - opspulse-internal
+
+  web:
+    image: ${WEB_IMAGE:-${OCI_REGISTRY:-local}/${OCI_NAMESPACE:-opspulse}/opspulse-web:${IMAGE_TAG:?IMAGE_TAG is required}}
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${PUBLIC_HTTP_BIND:-127.0.0.1:8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/nginx-health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - opspulse-internal
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+  kafka_data:
+
+networks:
+  opspulse-internal:
+    driver: bridge

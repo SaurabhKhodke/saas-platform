@@ -1,0 +1,30 @@
+{
+  "name": "@opspulse/consumer-rabbitmq",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@opspulse/config": "workspace:*",
+    "@opspulse/event-contracts": "workspace:*",
+    "@opspulse/shared-types": "workspace:*",
+    "@opspulse/telemetry": "workspace:*",
+    "@prisma/client": "6.19.3",
+    "amqplib": "2.4.3",
+    "dotenv": "16.6.1",
+    "ioredis": "6.1.0",
+    "pino": "10.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}

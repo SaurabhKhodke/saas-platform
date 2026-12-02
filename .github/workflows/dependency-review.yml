@@ -1,0 +1,32 @@
+name: Dependency & Security Review
+
+on:
+  pull_request:
+    branches:
+      - development
+      - master
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  dependency-review:
+    name: Dependency Review & Vulnerability Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: GitHub Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - run: corepack enable
+
+      - name: pnpm Lockfile Production Audit
+        run: pnpm audit --prod --audit-level=high

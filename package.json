@@ -1,0 +1,63 @@
+{
+  "name": "opspulse",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpsPulse — Multi-tenant Customer Operations & Distributed Systems Platform",
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=20.0.0 <25.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm build:packages && concurrently -n api,web,worker -c cyan,magenta,yellow \"pnpm --filter @opspulse/api dev\" \"pnpm --filter @opspulse/web dev\" \"pnpm --filter @opspulse/worker-bullmq dev\"",
+    "dev:messaging": "pnpm build:packages && concurrently -n outbox,rmq,kafka -c green,blue,white \"pnpm --filter @opspulse/worker-outbox-relay dev\" \"pnpm --filter @opspulse/consumer-rabbitmq dev\" \"pnpm --filter @opspulse/consumer-kafka dev\"",
+    "dev:api": "pnpm build:packages && pnpm --filter @opspulse/api dev",
+    "dev:web": "pnpm build:packages && pnpm --filter @opspulse/web dev",
+    "dev:worker": "pnpm build:packages && pnpm --filter @opspulse/worker-bullmq dev",
+    "dev:outbox": "pnpm build:packages && pnpm --filter @opspulse/worker-outbox-relay dev",
+    "dev:rabbitmq": "pnpm build:packages && pnpm --filter @opspulse/consumer-rabbitmq dev",
+    "dev:kafka": "pnpm build:packages && pnpm --filter @opspulse/consumer-kafka dev",
+    "dev:simulator": "pnpm build:packages && pnpm --filter @opspulse/simulator dev",
+    "build:packages": "pnpm --filter \"./packages/*\" build",
+    "build": "pnpm db:generate && pnpm build:packages && pnpm --filter @opspulse/api build && pnpm --filter @opspulse/worker-bullmq build && pnpm --filter @opspulse/worker-outbox-relay build && pnpm --filter @opspulse/consumer-rabbitmq build && pnpm --filter @opspulse/consumer-kafka build && pnpm --filter @opspulse/simulator build && pnpm --filter @opspulse/web build",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "pnpm db:generate && pnpm build:packages && pnpm -r --workspace-concurrency=1 typecheck",
+    "test": "pnpm build:packages && pnpm test:telemetry && pnpm test:api && pnpm test:worker && pnpm test:outbox && pnpm test:rabbitmq && pnpm test:kafka && pnpm test:simulator && pnpm test:web",
+    "test:telemetry": "pnpm build:packages && pnpm --filter @opspulse/telemetry test",
+    "test:api": "pnpm build:packages && node scripts/ensure-test-db.mjs && pnpm --filter @opspulse/api test",
+    "test:worker": "pnpm build:packages && node scripts/ensure-test-db.mjs && pnpm --filter @opspulse/worker-bullmq test",
+    "test:outbox": "pnpm build:packages && node scripts/ensure-test-db.mjs && pnpm --filter @opspulse/worker-outbox-relay test",
+    "test:rabbitmq": "pnpm build:packages && node scripts/ensure-test-db.mjs && pnpm --filter @opspulse/consumer-rabbitmq test",
+    "test:kafka": "pnpm build:packages && node scripts/ensure-test-db.mjs && pnpm --filter @opspulse/consumer-kafka test",
+    "test:simulator": "pnpm build:packages && node scripts/ensure-test-db.mjs && pnpm --filter @opspulse/simulator test",
+    "test:web": "pnpm build:packages && pnpm --filter @opspulse/web test",
+    "db:generate": "prisma generate --schema=prisma/schema.prisma",
+    "db:migrate": "prisma migrate dev --schema=prisma/schema.prisma",
+    "db:migrate:deploy": "prisma migrate deploy --schema=prisma/schema.prisma",
+    "db:validate": "prisma validate --schema=prisma/schema.prisma",
+    "db:seed": "pnpm build:packages && tsx prisma/seed.ts",
+    "db:studio": "prisma studio --schema=prisma/schema.prisma",
+    "db:status": "prisma migrate status --schema=prisma/schema.prisma"
+  },
+  "dependencies": {
+    "@prisma/client": "6.19.3"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.10.0",
+    "argon2": "0.45.2",
+    "concurrently": "8.0.0",
+    "dotenv": "16.6.1",
+    "eslint": "10.16.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "eslint-plugin-react-refresh": "0.5.8",
+    "globals": "17.14.0",
+    "prettier": "3.8.1",
+    "prisma": "6.19.3",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0"
+  }
+}

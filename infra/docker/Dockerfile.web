@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1.7
+
+# ==============================================================================
+# OpsPulse Frontend (React + Vite SPA) & Non-Root Nginx Gateway
+# Standards: Pinned base images, multi-stage build, non-root nginx user (uid 101)
+# ==============================================================================
+
+FROM node:24.15.0-bookworm-slim AS web-builder
+RUN corepack enable && corepack prepare pnpm@12.23.0 --activate
+WORKDIR /app
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .nvmrc ./
+COPY packages/config/package.json packages/config/package.json
+COPY packages/event-contracts/package.json packages/event-contracts/package.json
+COPY packages/shared-types/package.json packages/shared-types/package.json
+COPY packages/telemetry/package.json packages/telemetry/package.json
+COPY packages/validation/package.json packages/validation/package.json
+COPY apps/api/package.json apps/api/package.json
+COPY apps/simulator/package.json apps/simulator/package.json
+COPY apps/workers/bullmq/package.json apps/workers/bullmq/package.json
+COPY apps/workers/outbox-relay/package.json apps/workers/outbox-relay/package.json
+COPY apps/workers/rabbitmq/package.json apps/workers/rabbitmq/package.json
+COPY apps/workers/kafka/package.json apps/workers/kafka/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY prisma/schema.prisma prisma/schema.prisma
+
+RUN pnpm install --frozen-lockfile
+
+COPY packages/shared-types packages/shared-types
+COPY packages/validation packages/validation
+COPY apps/web apps/web
+COPY tsconfig.base.json ./
+
+ENV VITE_API_BASE_URL=/api/v1
+
+RUN pnpm --filter @opspulse/shared-types build \
+  && pnpm --filter @opspulse/validation build \
+  && pnpm --filter @opspulse/web build
+
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS web
+USER root
+COPY infra/nginx/nginx.container.conf /etc/nginx/conf.d/default.conf
+COPY --chown=101:101 --from=web-builder /app/apps/web/dist /usr/share/nginx/html
+USER 101
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=5 \
+  CMD ["wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/nginx-health"]
+CMD ["nginx", "-g", "daemon off;"]
