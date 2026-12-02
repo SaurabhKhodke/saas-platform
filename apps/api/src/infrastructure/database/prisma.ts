@@ -1,7 +1,38 @@
+import { randomUUID } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
-import { faultRuntime, withSpan } from '@opspulse/telemetry';
+import {
+  faultRuntime,
+  publishVisualizerBatch,
+  withSpan,
+  type PublishVisualizerInput,
+} from '@opspulse/telemetry';
 import { getConfig } from '../../config/env.js';
-import { apiMetrics, recordActiveRequestStage } from '../telemetry/telemetry.js';
+import { getCacheRedis } from '../cache/redis.js';
+import {
+  apiMetrics,
+  getTelemetryCorrelationContext,
+  recordActiveRequestStage,
+} from '../telemetry/telemetry.js';
+
+const PG_VISUALIZER_MODELS = new Set([
+  'Customer',
+  'Ticket',
+  'TicketComment',
+  'TicketEvent',
+  'OutboxEvent',
+  'WorkflowExecution',
+  'AnalyticsEventProjection',
+]);
+
+const PG_WRITE_OPS = new Set([
+  'create',
+  'createMany',
+  'update',
+  'updateMany',
+  'upsert',
+  'delete',
+  'deleteMany',
+]);
 
 const config = getConfig();
 
@@ -89,6 +120,41 @@ function createInstrumentedPrisma(): PrismaClient {
             status: ok ? 'ok' : 'error',
             startedAt: startedIso,
           });
+
+          if (model && PG_VISUALIZER_MODELS.has(model) && process.env.NODE_ENV !== 'test') {
+            const { traceId, correlationId } = getTelemetryCorrelationContext();
+            const opId = randomUUID();
+            const isWrite = PG_WRITE_OPS.has(operation);
+            const delayedFault = faultRuntime.getActiveFault('db_query_delay');
+            const isSlow = durationMs >= 45 || Boolean(delayedFault);
+            const batch: PublishVisualizerInput[] = [
+              {
+                traceId,
+                correlationId,
+                technology: 'postgres',
+                eventType: isSlow
+                  ? 'postgres.slow_query'
+                  : isWrite
+                    ? 'postgres.mutation'
+                    : 'postgres.query',
+                source: 'pg-pool',
+                destination: model === 'OutboxEvent' ? 'postgres-outbox' : 'postgres-storage',
+                operationId: opId,
+                status: !ok ? 'error' : isSlow ? 'retrying' : 'success',
+                durationMs,
+                label: `${opLabel} (${durationMs}ms${delayedFault ? ' +delay' : ''})`,
+                metadata: {
+                  model,
+                  operation,
+                  write: isWrite,
+                  slowFaultActive: Boolean(delayedFault),
+                  durationMs,
+                },
+              },
+            ];
+            const redis = getCacheRedis();
+            void publishVisualizerBatch(batch, redis.status === 'ready' ? redis : null);
+          }
         }
       },
     },
@@ -98,6 +164,52 @@ function createInstrumentedPrisma(): PrismaClient {
 }
 
 export const prisma: PrismaClient = createInstrumentedPrisma();
+
+export async function getPostgresVisualizerStats(): Promise<{
+  status: 'available' | 'unavailable';
+  activeConnections: number;
+  idleConnections: number;
+  totalConnections: number;
+  maxConnections: number;
+}> {
+  try {
+    const [activityRows, maxRows] = await Promise.all([
+      prisma.$queryRaw<Array<{ state: string | null; count: bigint }>>`
+        SELECT state, count(*)::bigint AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+        GROUP BY state
+      `,
+      prisma.$queryRaw<Array<{ max_connections: string }>>`SHOW max_connections`,
+    ]);
+
+    let active = 0;
+    let idle = 0;
+    let total = 0;
+    for (const row of activityRows) {
+      const c = Number(row.count);
+      total += c;
+      if (row.state === 'active') active += c;
+      else if (row.state === 'idle') idle += c;
+    }
+
+    return {
+      status: 'available',
+      activeConnections: active,
+      idleConnections: idle,
+      totalConnections: total,
+      maxConnections: Number(maxRows[0]?.max_connections ?? 100),
+    };
+  } catch {
+    return {
+      status: 'unavailable',
+      activeConnections: 0,
+      idleConnections: 0,
+      totalConnections: 0,
+      maxConnections: 0,
+    };
+  }
+}
 
 export async function checkDatabaseHealth(): Promise<{ ok: boolean; latencyMs: number }> {
   const startedAt = performance.now();

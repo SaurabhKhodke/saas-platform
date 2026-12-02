@@ -315,7 +315,13 @@ export const visualizerProbeSchema = z.object({
     'redis_cache_lookup',
     'redis_cache_invalidate',
     'redis_ops_lab',
+    'postgres_indexed_lookup',
+    'postgres_slow_query',
+    'rabbitmq_topic_routing',
     'rabbitmq_unmatched_direct',
+    'kafka_partition_produce',
+    'bullmq_demo_job',
+    'ticket_full_flow',
   ]),
   keySuffix: z
     .string()
@@ -328,6 +334,8 @@ export const visualizerProbeSchema = z.object({
     .trim()
     .regex(/^[a-zA-Z0-9._-]{1,64}$/)
     .optional(),
+  delayMs: z.coerce.number().int().min(0).max(10000).optional(),
+  count: z.coerce.number().int().min(1).max(10).optional(),
 });
 
 export type VisualizerProbeInput = z.infer<typeof visualizerProbeSchema>;

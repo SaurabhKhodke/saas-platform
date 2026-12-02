@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import {
   Activity,
+  BookOpen,
   Box,
   Filter,
+  GitBranch,
   Info,
   Mail,
 } from 'lucide-react';
@@ -13,19 +15,23 @@ import { cn, formatDateTime } from '@/lib/utils';
 import {
   getStatusVisualColor,
   TOPOLOGY_GRAPHS,
+  type TopologyEdgeDef,
   type VisualizerTopologySnapshot,
 } from './visualizer-topology';
+import { explainVisualizerEvent } from './explanation-engine';
 
 interface InspectionPanelProps {
   technology: VisualizerTechnology;
   snapshot: VisualizerTopologySnapshot | null;
   selectedEvent: VisualizerEvent | null;
   selectedNodeId: string | null;
+  selectedEdge?: TopologyEdgeDef | null;
   allEvents: VisualizerEvent[];
   nodeTrafficCounts: Record<string, { incoming: number; outgoing: number }>;
   onSelectEvent: (event: VisualizerEvent) => void;
   onFilterByTraceId: (traceId: string | null) => void;
   activeTraceFilter: string | null;
+  showTechnicalByDefault?: boolean;
 }
 
 export function InspectionPanel({
@@ -33,19 +39,24 @@ export function InspectionPanel({
   snapshot,
   selectedEvent,
   selectedNodeId,
+  selectedEdge,
   allEvents,
   nodeTrafficCounts,
   onSelectEvent,
   onFilterByTraceId,
   activeTraceFilter,
+  showTechnicalByDefault = false,
 }: InspectionPanelProps) {
   const [explicitTab, setExplicitTab] = useState<'packet' | 'component' | 'limits' | null>(null);
-  const tab = explicitTab ?? (selectedNodeId && !selectedEvent ? 'component' : 'packet');
+  const [activeGlossaryTerm, setActiveGlossaryTerm] = useState<string | null>(null);
+  const tab = explicitTab ?? ((selectedNodeId || selectedEdge) && !selectedEvent ? 'component' : 'packet');
   const setTab = (next: 'packet' | 'component' | 'limits') => setExplicitTab(next);
 
   const selectedNode =
     TOPOLOGY_GRAPHS[technology].nodes.find((n) => n.id === selectedNodeId) ??
     TOPOLOGY_GRAPHS[technology].nodes[0];
+
+  const explanation = selectedEvent ? explainVisualizerEvent(selectedEvent) : null;
 
   const correlatedHops = selectedEvent
     ? allEvents.filter(
@@ -124,6 +135,67 @@ export function InspectionPanel({
                     {getStatusVisualColor(selectedEvent.status).label}
                   </Badge>
                 </div>
+
+                {explanation && (
+                  <div
+                    className="space-y-2 rounded-md border border-indigo-200 bg-indigo-50/60 p-2.5 text-[11px] text-slate-800"
+                    data-testid="visualizer-step-explanation"
+                  >
+                    <p className="font-semibold text-indigo-950">{explanation.headline}</p>
+                    <p className="text-slate-700">{explanation.whatHappened}</p>
+                    <div className="space-y-1 border-t border-indigo-100 pt-1.5 text-[10.5px]">
+                      <p>
+                        <strong className="text-slate-700">Why it happened:</strong>{' '}
+                        {explanation.whyItHappened}
+                      </p>
+                      <p>
+                        <strong className="text-slate-700">Why this exists:</strong>{' '}
+                        {explanation.whyComponentExists}
+                      </p>
+                      <p>
+                        <strong className="text-slate-700">What happens next:</strong>{' '}
+                        {explanation.whatHappensNext}
+                      </p>
+                      <p className="text-amber-900">
+                        <strong>If this failed:</strong> {explanation.ifItFailed}
+                      </p>
+                    </div>
+                    {explanation.glossaryTerms.length > 0 && (
+                      <div className="border-t border-indigo-100 pt-1.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <BookOpen className="h-3 w-3 text-indigo-600" />
+                          {explanation.glossaryTerms.map((g) => (
+                            <button
+                              key={g.term}
+                              type="button"
+                              onClick={() =>
+                                setActiveGlossaryTerm((prev) => (prev === g.term ? null : g.term))
+                              }
+                              className={cn(
+                                'rounded-full border px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+                                activeGlossaryTerm === g.term
+                                  ? 'border-indigo-600 bg-indigo-600 text-white'
+                                  : 'border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-100',
+                              )}
+                            >
+                              {g.term}
+                            </button>
+                          ))}
+                        </div>
+                        {activeGlossaryTerm &&
+                          explanation.glossaryTerms.find((g) => g.term === activeGlossaryTerm) && (
+                            <p className="mt-1.5 rounded bg-white p-1.5 text-[10.5px] text-slate-700 shadow-xs">
+                              <strong>{activeGlossaryTerm}:</strong>{' '}
+                              {
+                                explanation.glossaryTerms.find((g) => g.term === activeGlossaryTerm)
+                                  ?.plainMeaning
+                              }
+                            </p>
+                          )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2 rounded-md border border-slate-200 bg-slate-50 p-2.5 text-[11px]">
                   <div>
@@ -218,40 +290,88 @@ export function InspectionPanel({
                   </div>
                 </div>
 
-                <div>
-                  <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                    Sanitized Metadata
-                  </p>
-                  <pre className="max-h-44 overflow-auto rounded-md bg-slate-900 p-2.5 font-mono text-[10.5px] text-slate-100">
+                <details open={showTechnicalByDefault}>
+                  <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-wide text-slate-500 hover:text-slate-800">
+                    Technical Telemetry &amp; Sanitized Metadata
+                  </summary>
+                  {explanation && (
+                    <p className="mt-1.5 rounded bg-slate-100 px-2 py-1 font-mono text-[10.5px] text-slate-700">
+                      {explanation.technicalSummary}
+                    </p>
+                  )}
+                  <pre className="mt-1.5 max-h-44 overflow-auto rounded-md bg-slate-900 p-2.5 font-mono text-[10.5px] text-slate-100">
                     {JSON.stringify(selectedEvent.metadata, null, 2)}
                   </pre>
-                </div>
+                </details>
               </>
             )}
           </div>
         )}
 
-        {tab === 'component' && selectedNode && (
+        {tab === 'component' && (
           <div className="space-y-3">
-            <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-sm font-semibold text-slate-900">{selectedNode.label}</p>
-                <Badge variant="default" className="uppercase text-[10px]">
-                  {selectedNode.kind}
-                </Badge>
-              </div>
-              <p className="mt-0.5 text-[11px] text-slate-500">{selectedNode.sublabel}</p>
-              <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
-                <div className="rounded bg-white px-2 py-1 border border-slate-200">
-                  Incoming: <strong className="font-mono">{nodeTrafficCounts[selectedNode.id]?.incoming ?? 0}</strong>
+            {selectedEdge && (
+              <div className="rounded-md border border-sky-200 bg-sky-50/70 p-2.5 text-[11px]">
+                <div className="flex items-center gap-1.5 font-semibold text-sky-950">
+                  <GitBranch className="h-3.5 w-3.5 text-sky-600" />
+                  <span>Connection: {selectedEdge.label ?? `${selectedEdge.from} → ${selectedEdge.to}`}</span>
                 </div>
-                <div className="rounded bg-white px-2 py-1 border border-slate-200">
-                  Outgoing: <strong className="font-mono">{nodeTrafficCounts[selectedNode.id]?.outgoing ?? 0}</strong>
-                </div>
+                <p className="mt-1 text-slate-700">
+                  {selectedEdge.plainDescription ??
+                    `Carries real-time operations from ${selectedEdge.from} to ${selectedEdge.to}.`}
+                </p>
               </div>
-            </div>
+            )}
 
-            {snapshot && (technology === 'redis' || selectedNode.id === 'u:redis') && (
+            {selectedNode && (
+              <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-sm font-semibold text-slate-900">{selectedNode.label}</p>
+                  <Badge variant="default" className="uppercase text-[10px]">
+                    {selectedNode.kind}
+                  </Badge>
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-500">{selectedNode.sublabel}</p>
+                {selectedNode.plainRole && (
+                  <p className="mt-2 rounded bg-white p-2 text-[11px] leading-snug text-slate-700 border border-slate-100">
+                    <strong className="text-slate-900">Role in architecture:</strong>{' '}
+                    {selectedNode.plainRole}
+                  </p>
+                )}
+                <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
+                  <div className="rounded bg-white px-2 py-1 border border-slate-200">
+                    Incoming: <strong className="font-mono">{nodeTrafficCounts[selectedNode.id]?.incoming ?? 0}</strong>
+                  </div>
+                  <div className="rounded bg-white px-2 py-1 border border-slate-200">
+                    Outgoing: <strong className="font-mono">{nodeTrafficCounts[selectedNode.id]?.outgoing ?? 0}</strong>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {snapshot?.postgres && (technology === 'postgres' || selectedNode?.id === 'u:postgres' || selectedNode?.id === 'pg:db') && (
+              <div className="space-y-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  Live PostgreSQL Connections &amp; Health
+                </p>
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <div className="rounded border border-slate-200 px-2 py-1">
+                    Active Queries: <strong>{snapshot.postgres.activeConnections}</strong>
+                  </div>
+                  <div className="rounded border border-slate-200 px-2 py-1">
+                    Idle Pool Conns: <strong>{snapshot.postgres.idleConnections}</strong>
+                  </div>
+                  <div className="rounded border border-slate-200 px-2 py-1">
+                    Total / Max: <strong>{snapshot.postgres.totalConnections}/{snapshot.postgres.maxConnections}</strong>
+                  </div>
+                  <div className="rounded border border-slate-200 px-2 py-1">
+                    Ping Latency: <strong>{snapshot.postgres.latencyMs ?? '—'} ms</strong>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {snapshot && (technology === 'redis' || selectedNode?.id === 'u:redis') && (
               <div className="space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                   Live Redis Keyspace & Cache Stats
@@ -301,7 +421,7 @@ export function InspectionPanel({
               </div>
             )}
 
-            {snapshot && (technology === 'rabbitmq' || selectedNode.id === 'u:rabbitmq') && (
+            {snapshot && (technology === 'rabbitmq' || selectedNode?.id === 'u:rabbitmq') && (
               <div className="space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                   RabbitMQ Bindings & Live Queues (Prefetch {snapshot.rabbitmq.prefetch})
@@ -325,7 +445,7 @@ export function InspectionPanel({
               </div>
             )}
 
-            {snapshot && (technology === 'kafka' || selectedNode.id === 'u:kafka') && (
+            {snapshot && (technology === 'kafka' || selectedNode?.id === 'u:kafka') && (
               <div className="space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                   Kafka Partition Offsets & Consumer Lag
@@ -364,7 +484,7 @@ export function InspectionPanel({
               </div>
             )}
 
-            {snapshot && (technology === 'bullmq' || selectedNode.id === 'u:bullmq') && (
+            {snapshot && (technology === 'bullmq' || selectedNode?.id === 'u:bullmq') && (
               <div className="space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                   BullMQ Queues (Concurrency {snapshot.bullmq.workerConcurrency})

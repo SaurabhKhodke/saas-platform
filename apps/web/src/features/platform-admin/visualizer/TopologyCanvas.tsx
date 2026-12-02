@@ -1,8 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  CheckCircle2,
   Cpu,
   Database,
+  Focus,
   GitBranch,
   HardDrive,
   Layers,
@@ -20,37 +22,49 @@ import {
   getStatusVisualColor,
   resolveNodesForMode,
   TOPOLOGY_GRAPHS,
+  type TopologyEdgeDef,
   type TopologyNodeDef,
   type VisualizerTopologySnapshot,
 } from './visualizer-topology';
 
-export interface ActivePacketAnimation {
+export interface ActivePacketSpec {
   id: string;
   event: VisualizerEvent;
   source: string;
   destination: string;
-  progress: number; // 0..1
+  startedAtMs: number;
+  durationMs: number;
+  frozenProgress?: number;
 }
 
 interface TopologyCanvasProps {
   technology: VisualizerTechnology;
   snapshot: VisualizerTopologySnapshot | null;
-  activePackets: ActivePacketAnimation[];
+  activePackets: ActivePacketSpec[];
   selectedEvent: VisualizerEvent | null;
   selectedNodeId: string | null;
+  selectedEdgeId?: string | null;
+  focusNodeIds?: readonly string[] | null;
+  isolateFocusNodes?: boolean;
+  completedNodeIds?: ReadonlySet<string>;
+  failedNodeIds?: ReadonlySet<string>;
+  retryingNodeIds?: ReadonlySet<string>;
+  showLaneHeaders?: boolean;
   nodeTrafficCounts: Record<string, { incoming: number; outgoing: number }>;
   zoom: number;
   pan: { x: number; y: number };
   onZoomChange: (nextZoom: number) => void;
   onPanChange: (nextPan: { x: number; y: number }) => void;
   onResetView: () => void;
+  onFitActivePath?: () => void;
   onSelectNode: (nodeId: string) => void;
+  onSelectEdge?: (edge: TopologyEdgeDef) => void;
   onSelectPacket: (event: VisualizerEvent) => void;
 }
 
 function getNodeCenter(node: TopologyNodeDef) {
-  const w = node.width ?? 170;
-  const h = node.height ?? 62;
+  const w = node.width ?? 186;
+  const h = node.height ?? 74;
   return {
     x: node.x + w / 2,
     y: node.y + h / 2,
@@ -59,27 +73,72 @@ function getNodeCenter(node: TopologyNodeDef) {
   };
 }
 
+function computeQuadraticCurve(
+  c1: { x: number; y: number },
+  c2: { x: number; y: number },
+  curveOffset = 0,
+) {
+  const midX = (c1.x + c2.x) / 2;
+  const midY = (c1.y + c2.y) / 2;
+  if (!curveOffset) {
+    return { cx: midX, cy: midY, labelX: midX, labelY: midY - 10 };
+  }
+  const dx = c2.x - c1.x;
+  const dy = c2.y - c1.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const cx = midX + nx * curveOffset;
+  const cy = midY + ny * curveOffset;
+  // Midpoint along quadratic Bezier at t=0.5
+  const labelX = 0.25 * c1.x + 0.5 * cx + 0.25 * c2.x;
+  const labelY = 0.25 * c1.y + 0.5 * cy + 0.25 * c2.y - 8;
+  return { cx, cy, labelX, labelY };
+}
+
+function evalBezierPoint(
+  p0: { x: number; y: number },
+  ctrl: { cx: number; cy: number },
+  p2: { x: number; y: number },
+  t: number,
+) {
+  const u = 1 - t;
+  return {
+    x: u * u * p0.x + 2 * u * t * ctrl.cx + t * t * p2.x,
+    y: u * u * p0.y + 2 * u * t * ctrl.cy + t * t * p2.y,
+  };
+}
+
 function getNodeBadgeMeta(
   node: TopologyNodeDef,
   snapshot: VisualizerTopologySnapshot | null,
 ): { badgeText?: string; stateColor: string } {
-  if (!snapshot) return { stateColor: 'bg-slate-300' };
+  if (!snapshot) return { stateColor: 'bg-slate-400' };
 
   if (node.id === 'u:redis' || node.id === 'redis-server') {
     return {
-      badgeText: `${snapshot.redis.dbSize} keys | H:${snapshot.redis.cacheStats.hits} M:${snapshot.redis.cacheStats.misses}`,
+      badgeText: `${snapshot.redis.dbSize} keys | Hit:${snapshot.redis.cacheStats.hits} Miss:${snapshot.redis.cacheStats.misses}`,
       stateColor: snapshot.redis.status === 'available' ? 'bg-emerald-500' : 'bg-red-500',
     };
   }
   if (node.id === 'redis-keyspace') {
     return {
-      badgeText: `${snapshot.redis.sampleKeys.length} cached`,
+      badgeText: `${snapshot.redis.sampleKeys.length} active keys`,
       stateColor: snapshot.redis.status === 'available' ? 'bg-emerald-500' : 'bg-red-500',
     };
   }
-  if (node.id === 'u:postgres' || node.id === 'u:outbox') {
+  if (node.id === 'u:postgres' || node.id === 'postgres-storage' || node.id === 'pg-pool') {
+    const pg = snapshot.postgres;
+    if (pg) {
+      return {
+        badgeText: `${pg.status === 'available' ? 'UP' : 'DOWN'} | ${pg.latencyMs}ms | Pool ${pg.activeConnections}/${pg.maxConnections}`,
+        stateColor: pg.status === 'available' ? 'bg-emerald-500' : 'bg-red-500',
+      };
+    }
+  }
+  if (node.id === 'u:outbox' || node.id === 'postgres-outbox') {
     return {
-      badgeText: `Pending:${snapshot.outbox.pending} Pub:${snapshot.outbox.published}`,
+      badgeText: `Pending:${snapshot.outbox.pending} Published:${snapshot.outbox.published}`,
       stateColor: snapshot.outbox.failed > 0 ? 'bg-amber-500' : 'bg-emerald-500',
     };
   }
@@ -97,7 +156,7 @@ function getNodeBadgeMeta(
     const q = snapshot.rabbitmq.queues.find((item) => item.name === qName);
     if (q) {
       return {
-        badgeText: `R:${q.messagesReady} U:${q.messagesUnacknowledged} C:${q.consumers}`,
+        badgeText: `Ready:${q.messagesReady} Unacked:${q.messagesUnacknowledged} C:${q.consumers}`,
         stateColor: q.consumers > 0 ? 'bg-emerald-500' : 'bg-amber-500',
       };
     }
@@ -107,7 +166,7 @@ function getNodeBadgeMeta(
       .filter((q) => q.isDlq)
       .reduce((s, q) => s + q.messagesTotal, 0);
     return {
-      badgeText: `DLQ msgs: ${dlqCount}`,
+      badgeText: `DLQ messages: ${dlqCount}`,
       stateColor: dlqCount > 0 ? 'bg-red-500' : 'bg-slate-400',
     };
   }
@@ -116,7 +175,7 @@ function getNodeBadgeMeta(
     const q = snapshot.rabbitmq.queues.find((item) => item.name === qName);
     const paused = snapshot.activeFaults.some((f) => f.experimentKey === 'rabbitmq_consumer_paused');
     return {
-      badgeText: paused ? 'PAUSED' : `${q?.consumers ?? 0} active`,
+      badgeText: paused ? 'PAUSED (fault)' : `${q?.consumers ?? 0} consumer active`,
       stateColor: paused ? 'bg-amber-500' : (q?.consumers ?? 0) > 0 ? 'bg-emerald-500' : 'bg-slate-400',
     };
   }
@@ -146,7 +205,7 @@ function getNodeBadgeMeta(
   if (node.id === 'kafka-consumer-group' || node.id === 'kafka-consumer-0') {
     const paused = snapshot.activeFaults.some((f) => f.experimentKey === 'kafka_consumer_paused');
     return {
-      badgeText: paused ? 'PAUSED' : `${snapshot.kafka.groupState} (${snapshot.kafka.members.length})`,
+      badgeText: paused ? 'PAUSED (fault)' : `${snapshot.kafka.groupState} (${snapshot.kafka.members.length} member)`,
       stateColor: paused ? 'bg-amber-500' : 'bg-emerald-500',
     };
   }
@@ -198,26 +257,26 @@ function getNodeBadgeMeta(
 function NodeKindIcon({ kind }: { kind: TopologyNodeDef['kind'] }) {
   switch (kind) {
     case 'client':
-      return <Network className="h-3.5 w-3.5 text-sky-600" />;
+      return <Network className="h-4 w-4 text-sky-600" />;
     case 'service':
-      return <Server className="h-3.5 w-3.5 text-indigo-600" />;
+      return <Server className="h-4 w-4 text-indigo-600" />;
     case 'cache':
-      return <HardDrive className="h-3.5 w-3.5 text-rose-600" />;
+      return <HardDrive className="h-4 w-4 text-rose-600" />;
     case 'database':
-      return <Database className="h-3.5 w-3.5 text-emerald-600" />;
+      return <Database className="h-4 w-4 text-emerald-600" />;
     case 'exchange':
-      return <GitBranch className="h-3.5 w-3.5 text-amber-600" />;
+      return <GitBranch className="h-4 w-4 text-amber-600" />;
     case 'queue':
-      return <Layers className="h-3.5 w-3.5 text-violet-600" />;
+      return <Layers className="h-4 w-4 text-violet-600" />;
     case 'dlq':
-      return <ShieldAlert className="h-3.5 w-3.5 text-red-600" />;
+      return <ShieldAlert className="h-4 w-4 text-red-600" />;
     case 'consumer':
     case 'worker':
-      return <Cpu className="h-3.5 w-3.5 text-cyan-600" />;
+      return <Cpu className="h-4 w-4 text-cyan-600" />;
     case 'broker':
-      return <Radio className="h-3.5 w-3.5 text-orange-600" />;
+      return <Radio className="h-4 w-4 text-orange-600" />;
     default:
-      return <Activity className="h-3.5 w-3.5 text-indigo-600" />;
+      return <Activity className="h-4 w-4 text-indigo-600" />;
   }
 }
 
@@ -227,48 +286,91 @@ export function TopologyCanvas({
   activePackets,
   selectedEvent,
   selectedNodeId,
+  selectedEdgeId = null,
+  focusNodeIds = null,
+  isolateFocusNodes = false,
+  completedNodeIds,
+  failedNodeIds,
+  retryingNodeIds,
+  showLaneHeaders = true,
   nodeTrafficCounts,
   zoom,
   pan,
   onZoomChange,
   onPanChange,
   onResetView,
+  onFitActivePath,
   onSelectNode,
+  onSelectEdge,
   onSelectPacket,
 }: TopologyCanvasProps) {
   const graph = TOPOLOGY_GRAPHS[technology];
   const draggingRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [frameNow, setFrameNow] = useState<number>(() => performance.now());
+
+  const hasLiveAnimation = useMemo(
+    () => activePackets.some((p) => p.frozenProgress === undefined),
+    [activePackets],
+  );
+
+  // Single consolidated RAF clock for smooth 60fps packet traversal with zero timer leaks
+  useEffect(() => {
+    if (!hasLiveAnimation) return;
+    let frameId = 0;
+    const tick = (now: number) => {
+      setFrameNow(now);
+      frameId = requestAnimationFrame(tick);
+    };
+    frameId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frameId);
+  }, [hasLiveAnimation]);
+
+  const visibleNodes = useMemo(() => {
+    if (!isolateFocusNodes || !focusNodeIds || focusNodeIds.length === 0) {
+      return graph.nodes;
+    }
+    const allowed = new Set(focusNodeIds);
+    const filtered = graph.nodes.filter((n) => allowed.has(n.id));
+    return filtered.length > 0 ? filtered : graph.nodes;
+  }, [focusNodeIds, graph.nodes, isolateFocusNodes]);
 
   const nodeLookup = useMemo(() => {
     const map = new Map<string, TopologyNodeDef>();
-    for (const node of graph.nodes) {
+    for (const node of visibleNodes) {
       map.set(node.id, node);
     }
     return map;
-  }, [graph.nodes]);
+  }, [visibleNodes]);
 
-  const highlightedNodes = useMemo(() => {
-    const set = new Set<string>();
-    if (selectedNodeId) set.add(selectedNodeId);
-    for (const pkt of activePackets) {
-      set.add(pkt.source);
-      set.add(pkt.destination);
-    }
-    if (selectedEvent) {
-      const resolved = resolveNodesForMode(selectedEvent, technology);
-      if (resolved) {
-        set.add(resolved.source);
-        set.add(resolved.destination);
-      }
-    }
-    return set;
-  }, [activePackets, selectedEvent, selectedNodeId, technology]);
+  const visibleEdges = useMemo(
+    () => graph.edges.filter((e) => nodeLookup.has(e.from) && nodeLookup.has(e.to)),
+    [graph.edges, nodeLookup],
+  );
 
   const selectedEdgePair = useMemo(() => {
     if (!selectedEvent) return null;
     return resolveNodesForMode(selectedEvent, technology);
   }, [selectedEvent, technology]);
+
+  const focusNodeSet = useMemo(
+    () => (focusNodeIds && focusNodeIds.length > 0 ? new Set(focusNodeIds) : null),
+    [focusNodeIds],
+  );
+
+  const activeNodeSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const pkt of activePackets) {
+      set.add(pkt.source);
+      set.add(pkt.destination);
+    }
+    if (selectedEdgePair) {
+      set.add(selectedEdgePair.source);
+      set.add(selectedEdgePair.destination);
+    }
+    return set;
+  }, [activePackets, selectedEdgePair]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('[data-topology-interactive="true"]')) {
@@ -301,10 +403,10 @@ export function TopologyCanvas({
   return (
     <div
       className={cn(
-        'relative flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-950/95 select-none',
+        'relative flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-950 select-none',
         isDragging ? 'cursor-grabbing' : 'cursor-grab',
       )}
-      style={{ minHeight: 500 }}
+      style={{ minHeight: 540 }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -313,12 +415,12 @@ export function TopologyCanvas({
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
           const delta = e.deltaY > 0 ? -0.1 : 0.1;
-          onZoomChange(Math.min(1.6, Math.max(0.55, Math.round((zoom + delta) * 100) / 100)));
+          onZoomChange(Math.min(1.6, Math.max(0.65, Math.round((zoom + delta) * 100) / 100)));
         }
       }}
       data-testid="visualizer-canvas"
     >
-      {/* Subtle Packet Tracer engineering grid background */}
+      {/* Engineering Dot Grid */}
       <div
         className="pointer-events-none absolute inset-0 opacity-20"
         style={{
@@ -328,7 +430,7 @@ export function TopologyCanvas({
         }}
       />
 
-      {/* Canvas header overlay */}
+      {/* Top-left Graph Title Badge */}
       <div className="pointer-events-none absolute top-3 left-3 z-20 flex items-center gap-2 rounded-md border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 backdrop-blur">
         <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
         <div>
@@ -337,14 +439,25 @@ export function TopologyCanvas({
         </div>
       </div>
 
-      {/* Zoom / Pan controls */}
+      {/* Top-right Zoom, Pan & Active-Path Controls */}
       <div
         className="absolute top-3 right-3 z-20 flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/90 p-1 backdrop-blur"
         data-topology-interactive="true"
       >
+        {onFitActivePath && (
+          <button
+            type="button"
+            onClick={onFitActivePath}
+            className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-slate-800 hover:text-white"
+            title="Fit active path to viewport"
+          >
+            <Focus className="h-3.5 w-3.5" />
+            Fit Path
+          </button>
+        )}
         <button
           type="button"
-          onClick={() => onZoomChange(Math.max(0.55, Math.round((zoom - 0.15) * 100) / 100))}
+          onClick={() => onZoomChange(Math.max(0.65, Math.round((zoom - 0.15) * 100) / 100))}
           className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
           title="Zoom out"
         >
@@ -371,6 +484,30 @@ export function TopologyCanvas({
         </button>
       </div>
 
+      {/* Bottom-left Visual Legend */}
+      <div className="pointer-events-none absolute bottom-3 left-3 z-20 flex flex-wrap items-center gap-3 rounded-md border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-[10.5px] text-slate-300 backdrop-blur">
+        <span className="flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-full bg-indigo-500 ring-2 ring-indigo-400/50" />
+          Active
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+          Completed / Hit
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-full bg-amber-500" />
+          Miss / Waiting
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-full bg-orange-500" />
+          Retrying
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-full bg-red-500" />
+          Error / DLQ
+        </span>
+      </div>
+
       {/* Interactive Pan/Zoom Stage */}
       <div
         className="absolute inset-0 flex items-center justify-center"
@@ -381,8 +518,8 @@ export function TopologyCanvas({
       >
         <svg
           viewBox={`0 0 ${graph.viewBoxWidth} ${graph.viewBoxHeight}`}
-          className="h-full w-full max-w-[1180px]"
-          style={{ minWidth: 900, minHeight: 500 }}
+          className="h-full w-full max-w-[1240px]"
+          style={{ minWidth: 820, minHeight: 500 }}
         >
           <defs>
             <marker
@@ -405,19 +542,49 @@ export function TopologyCanvas({
               markerHeight="7"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#6366f1" />
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#818cf8" />
             </marker>
           </defs>
 
-          {/* 1. Directional Edges */}
-          {graph.edges.map((edge) => {
+          {/* 0. Structured Architectural Lanes */}
+          {showLaneHeaders &&
+            graph.lanes.map((lane) => (
+              <g key={lane.label} transform={`translate(${lane.x}, 10)`}>
+                <rect
+                  x={0}
+                  y={0}
+                  width={lane.width}
+                  height={graph.viewBoxHeight - 20}
+                  rx={10}
+                  fill="rgba(15, 23, 42, 0.45)"
+                  stroke="rgba(51, 65, 85, 0.45)"
+                  strokeDasharray="4 4"
+                />
+                <text
+                  x={lane.width / 2}
+                  y={16}
+                  textAnchor="middle"
+                  fill="#64748b"
+                  fontSize="10"
+                  fontWeight="700"
+                  letterSpacing="0.08em"
+                >
+                  {lane.label}
+                </text>
+              </g>
+            ))}
+
+          {/* 1. Directional & Curved Edges */}
+          {visibleEdges.map((edge) => {
             const fromNode = nodeLookup.get(edge.from);
             const toNode = nodeLookup.get(edge.to);
             if (!fromNode || !toNode) return null;
             const c1 = getNodeCenter(fromNode);
             const c2 = getNodeCenter(toNode);
-            const midX = (c1.x + c2.x) / 2;
-            const midY = (c1.y + c2.y) / 2;
+            const curve = computeQuadraticCurve(c1, c2, edge.curveOffset ?? 0);
+            const pathD = edge.curveOffset
+              ? `M ${c1.x} ${c1.y} Q ${curve.cx} ${curve.cy} ${c2.x} ${c2.y}`
+              : `M ${c1.x} ${c1.y} L ${c2.x} ${c2.y}`;
 
             const isEdgeActive =
               activePackets.some(
@@ -433,36 +600,60 @@ export function TopologyCanvas({
                       selectedEdgePair.source === edge.to &&
                       selectedEdgePair.destination === edge.from)),
               );
+            const isSelectedEdge = selectedEdgeId === edge.id;
+            const isHovered = hoveredEdgeId === edge.id;
+            const isSubdued =
+              focusNodeSet !== null &&
+              (!focusNodeSet.has(edge.from) || !focusNodeSet.has(edge.to)) &&
+              !isEdgeActive;
 
             return (
-              <g key={edge.id}>
-                <line
-                  x1={c1.x}
-                  y1={c1.y}
-                  x2={c2.x}
-                  y2={c2.y}
-                  stroke={isEdgeActive ? '#818cf8' : '#334155'}
-                  strokeWidth={isEdgeActive ? 2.8 : 1.75}
+              <g
+                key={edge.id}
+                opacity={isSubdued ? 0.22 : 1}
+                className="cursor-pointer"
+                data-topology-interactive="true"
+                onClick={() => onSelectEdge?.(edge)}
+                onMouseEnter={() => setHoveredEdgeId(edge.id)}
+                onMouseLeave={() => setHoveredEdgeId(null)}
+              >
+                {/* Invisible wider hit target for reliable edge clicking/hovering */}
+                <path d={pathD} fill="none" stroke="transparent" strokeWidth={14} />
+                <path
+                  d={pathD}
+                  fill="none"
+                  stroke={
+                    isSelectedEdge
+                      ? '#38bdf8'
+                      : isEdgeActive || isHovered
+                        ? '#818cf8'
+                        : '#475569'
+                  }
+                  strokeWidth={isSelectedEdge || isEdgeActive || isHovered ? 3 : 1.8}
                   strokeDasharray={edge.dashed ? '6 5' : undefined}
-                  markerEnd={isEdgeActive ? 'url(#arrow-active)' : 'url(#arrow-default)'}
+                  markerEnd={
+                    isEdgeActive || isSelectedEdge || isHovered
+                      ? 'url(#arrow-active)'
+                      : 'url(#arrow-default)'
+                  }
                 />
                 {edge.label && (
-                  <g transform={`translate(${midX}, ${midY - 8})`}>
+                  <g transform={`translate(${curve.labelX}, ${curve.labelY})`}>
                     <rect
-                      x={-(edge.label.length * 3.1 + 6)}
-                      y={-9}
-                      width={edge.label.length * 6.2 + 12}
-                      height={16}
+                      x={-(edge.label.length * 3.2 + 8)}
+                      y={-10}
+                      width={edge.label.length * 6.4 + 16}
+                      height={17}
                       rx={4}
-                      fill="#0f172a"
-                      stroke={isEdgeActive ? '#6366f1' : '#1e293b'}
+                      fill="#020617"
+                      stroke={isEdgeActive || isSelectedEdge ? '#6366f1' : '#334155'}
                       strokeWidth={1}
                     />
                     <text
                       textAnchor="middle"
                       y={2}
-                      fill={isEdgeActive ? '#c7d2fe' : '#94a3b8'}
-                      fontSize="9.5"
+                      fill={isEdgeActive || isSelectedEdge ? '#c7d2fe' : '#cbd5e1'}
+                      fontSize="10"
                       fontFamily="ui-monospace, monospace"
                     >
                       {edge.label}
@@ -474,11 +665,21 @@ export function TopologyCanvas({
           })}
 
           {/* 2. Infrastructure Component Nodes */}
-          {graph.nodes.map((node) => {
-            const w = node.width ?? 170;
-            const h = node.height ?? 64;
+          {visibleNodes.map((node) => {
+            const w = node.width ?? 186;
+            const h = node.height ?? 74;
             const isSelected = selectedNodeId === node.id;
-            const isActive = highlightedNodes.has(node.id);
+            const isActive = activeNodeSet.has(node.id);
+            const isFailed = failedNodeIds?.has(node.id) ?? false;
+            const isRetrying = retryingNodeIds?.has(node.id) ?? false;
+            const isCompleted = !isActive && !isFailed && (completedNodeIds?.has(node.id) ?? false);
+            const isDimmed =
+              focusNodeSet !== null &&
+              !focusNodeSet.has(node.id) &&
+              !isSelected &&
+              !isActive &&
+              !isCompleted;
+
             const counts = nodeTrafficCounts[node.id] ?? { incoming: 0, outgoing: 0 };
             const { badgeText, stateColor } = getNodeBadgeMeta(node, snapshot);
 
@@ -487,11 +688,12 @@ export function TopologyCanvas({
                 key={node.id}
                 transform={`translate(${node.x}, ${node.y})`}
                 onClick={() => onSelectNode(node.id)}
-                className="cursor-pointer"
+                opacity={isDimmed ? 0.3 : 1}
+                className="cursor-pointer transition-opacity duration-200"
                 data-topology-interactive="true"
                 data-testid={`topology-node-${node.id}`}
               >
-                {isActive && (
+                {(isActive || isSelected || isFailed || isCompleted) && (
                   <rect
                     x={-4}
                     y={-4}
@@ -499,39 +701,57 @@ export function TopologyCanvas({
                     height={h + 8}
                     rx={12}
                     fill="none"
-                    stroke={isSelected ? '#38bdf8' : '#6366f1'}
-                    strokeWidth={2}
-                    opacity={0.75}
+                    stroke={
+                      isFailed
+                        ? '#ef4444'
+                        : isRetrying
+                          ? '#f97316'
+                          : isSelected
+                            ? '#38bdf8'
+                            : isActive
+                              ? '#818cf8'
+                              : '#10b981'
+                    }
+                    strokeWidth={isActive || isFailed ? 2.5 : 1.75}
+                    opacity={0.85}
                   />
                 )}
                 <foreignObject x={0} y={0} width={w} height={h}>
                   <div
                     className={cn(
-                      'flex h-full w-full flex-col justify-between rounded-lg border px-2.5 py-1.5 text-left shadow-lg transition-colors',
+                      'flex h-full w-full flex-col justify-between rounded-lg border px-3 py-2 text-left shadow-xl transition-colors',
                       isSelected
                         ? 'border-sky-400 bg-slate-900 text-white'
-                        : isActive
-                          ? 'border-indigo-400 bg-slate-900/95 text-slate-100'
-                          : 'border-slate-700/90 bg-slate-900/90 text-slate-200 hover:border-slate-500',
+                        : isFailed
+                          ? 'border-red-500 bg-red-950/60 text-red-50'
+                          : isActive
+                            ? 'border-indigo-400 bg-slate-900 text-white'
+                            : isCompleted
+                              ? 'border-emerald-500/80 bg-slate-900/95 text-slate-100'
+                              : 'border-slate-700/90 bg-slate-900/95 text-slate-100 hover:border-slate-500',
                     )}
                   >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-slate-100">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-100">
                           <NodeKindIcon kind={node.kind} />
                         </span>
-                        <span className="truncate text-[11px] font-semibold leading-tight">
+                        <span className="truncate text-xs font-semibold leading-tight">
                           {node.label}
                         </span>
                       </div>
-                      <span className={cn('h-2 w-2 shrink-0 rounded-full', stateColor)} />
+                      {isCompleted ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      ) : (
+                        <span className={cn('h-2.5 w-2.5 shrink-0 rounded-full', stateColor)} />
+                      )}
                     </div>
-                    <div className="flex items-center justify-between gap-1 text-[9.5px]">
-                      <span className="truncate text-slate-400">
+                    <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                      <span className="truncate text-slate-300">
                         {badgeText ?? node.sublabel}
                       </span>
                       {(counts.incoming > 0 || counts.outgoing > 0) && (
-                        <span className="shrink-0 rounded bg-slate-800 px-1 py-0.5 font-mono text-[9px] text-indigo-300">
+                        <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9.5px] text-indigo-300">
                           {counts.incoming}↓/{counts.outgoing}↑
                         </span>
                       )}
@@ -542,23 +762,37 @@ export function TopologyCanvas({
             );
           })}
 
-          {/* 3. Traveling Packet / Message / Job Tokens */}
+          {/* 3. Traveling Packet / Message / Job Tokens along Exact Edge Curve */}
           {activePackets.map((packet) => {
             const srcNode = nodeLookup.get(packet.source);
             const dstNode = nodeLookup.get(packet.destination);
             if (!srcNode || !dstNode) return null;
             const c1 = getNodeCenter(srcNode);
             const c2 = getNodeCenter(dstNode);
-            const t = Math.min(1, Math.max(0, packet.progress));
-            const px = c1.x + (c2.x - c1.x) * t;
-            const py = c1.y + (c2.y - c1.y) * t;
+
+            const matchingEdge = visibleEdges.find(
+              (e) =>
+                (e.from === packet.source && e.to === packet.destination) ||
+                (e.bidirectional && e.from === packet.destination && e.to === packet.source),
+            );
+            const rawCurve = matchingEdge?.curveOffset ?? 0;
+            const effectiveOffset =
+              matchingEdge && matchingEdge.from === packet.destination ? -rawCurve : rawCurve;
+            const ctrl = computeQuadraticCurve(c1, c2, effectiveOffset);
+
+            const rawT =
+              packet.frozenProgress !== undefined
+                ? packet.frozenProgress
+                : Math.min(1, Math.max(0, (frameNow - packet.startedAtMs) / packet.durationMs));
+            const pos = evalBezierPoint(c1, ctrl, c2, rawT);
+
             const visual = getStatusVisualColor(packet.event.status);
             const isSelectedPkt = selectedEvent?.eventId === packet.event.eventId;
 
             return (
               <g
                 key={packet.id}
-                transform={`translate(${px}, ${py})`}
+                transform={`translate(${pos.x}, ${pos.y})`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onSelectPacket(packet.event);
@@ -567,44 +801,43 @@ export function TopologyCanvas({
                 data-topology-interactive="true"
                 data-testid={`packet-token-${packet.event.eventType}`}
               >
-                <circle r={isSelectedPkt ? 16 : 13} fill={visual.stroke} opacity={0.22} />
+                <circle r={isSelectedPkt ? 18 : 14} fill={visual.stroke} opacity={0.25} />
                 <rect
-                  x={-11}
-                  y={-8}
-                  width={22}
-                  height={16}
+                  x={-12}
+                  y={-9}
+                  width={24}
+                  height={18}
                   rx={4}
                   fill={visual.fill}
                   stroke={visual.stroke}
                   strokeWidth={isSelectedPkt ? 2.5 : 1.75}
                 />
-                {/* Envelope flap */}
                 <path
-                  d="M -10 -7 L 0 1 L 10 -7"
+                  d="M -10 -7 L 0 2 L 10 -7"
                   fill="none"
                   stroke={visual.stroke}
-                  strokeWidth={1.3}
+                  strokeWidth={1.4}
                 />
                 {packet.event.label && (
-                  <g transform="translate(0, -16)">
+                  <g transform="translate(0, -18)">
                     <rect
-                      x={-Math.min(95, packet.event.label.length * 3.1 + 8)}
-                      y={-12}
-                      width={Math.min(190, packet.event.label.length * 6.2 + 16)}
-                      height={14}
-                      rx={3}
+                      x={-Math.min(108, packet.event.label.length * 3.2 + 10)}
+                      y={-13}
+                      width={Math.min(216, packet.event.label.length * 6.4 + 20)}
+                      height={15}
+                      rx={4}
                       fill="#020617"
                       stroke={visual.stroke}
-                      strokeWidth={0.9}
+                      strokeWidth={1}
                     />
                     <text
                       textAnchor="middle"
                       y={-2}
                       fill="#f8fafc"
-                      fontSize="8.5"
+                      fontSize="9.5"
                       fontFamily="ui-monospace, monospace"
                     >
-                      {packet.event.label.slice(0, 30)}
+                      {packet.event.label.slice(0, 34)}
                     </text>
                   </g>
                 )}

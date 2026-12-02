@@ -921,6 +921,7 @@ export type DeploymentStatus = (typeof DEPLOYMENT_STATUSES)[number];
 export const VISUALIZER_TECHNOLOGIES = [
   'unified',
   'redis',
+  'postgres',
   'rabbitmq',
   'kafka',
   'bullmq',
@@ -976,6 +977,12 @@ export const VISUALIZER_PROBE_ACTIONS = [
   'redis_cache_lookup',
   'redis_cache_invalidate',
   'redis_ops_lab',
+  'postgres_indexed_lookup',
+  'postgres_slow_query',
+  'rabbitmq_topic_routing',
   'rabbitmq_unmatched_direct',
+  'kafka_partition_produce',
+  'bullmq_demo_job',
+  'ticket_full_flow',
 ] as const;
 export type VisualizerProbeAction = (typeof VISUALIZER_PROBE_ACTIONS)[number];
